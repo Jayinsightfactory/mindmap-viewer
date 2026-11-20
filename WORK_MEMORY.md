@@ -2723,3 +2723,32 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: PR 생성 → CI 통과 확인 → squash 병합 → Railway 재배포 헬스·엔드포인트 응답 확인 → 워크트리 정리 및 중앙지휘실 동기화
 4. 검증 상태: `node --check routes/kakao-decrypt.js` PASS, `tests/unit/nenova-import-schedule-feed.test.js` 13/13 PASS, 카톡 관련 5개 스위트 59/59 PASS, 전체 `npm test` 51/51 suites (543/543 tests) PASS, `pstack-verify.cjs` 검증 예정
 5. 주의/잠금: 직원 PC 데몬 파일(`daemon/**`) 및 DB DDL 마이그레이션 0건 수정. 동명 채팅방 중복 시 503 차단 계약·반환 스키마·커서 정렬 100% 동일 유지. 연결 목표: g01, g18, g19 / 학습 반영: 반영완료
+- 검색어: 업무데이터 유입 부족 _spoolWorthUploading uploadPendingToSpool 중복캡처 file-change-watcher 하위폴더 네이버웍스드라이브 completeness 07시 오탐 BitmapAnd idx_events_type LATERAL g01 g19
+
+## 2026-11-20 승인 OneDrive 신규 업무파일 카나리
+
+- 검색어: 승인 OneDrive 업무 폴더 CI.pdf 신규 파일 장비 인계 담당자 체크포인트 클라우드 자리표시자
+- 기본 비활성. 공식 연결된 Orbit 사용자와 일치하는 장비의 관리 승인 파일이 담긴 승인 하위 폴더만 대상이다. 최초 검사는 기존 파일을 기준점에 기록한다. 이후 완성된 파일부터 ERP 수신 capability를 인증으로 확인한 뒤 올린다. 파일명 없이 신규·중복을 별도 집계한다.
+- 운영 승인 파일은 해당 PC의 .orbit/work-drive-onedrive-approved.json에 enabled, 공식 userId, OneDrive 상대 업무 경로를 관리자가 설정한다. root 레벨·경로 이탈·미확인 사용자는 거부한다. 운영 확장 전 실제 OneDrive 및 현 직원 세션을 확인한다.
+
+1. 작업 위치: mindmap-viewer / codex/approved-onedrive-new-files / 격리 worktree .orbit-drive-newfiles, main 기준 92ea40d.
+2. 완료: 선택적 승인 OneDrive 신규 파일 폴링·파일 지문 체크포인트·로컬 가용성 검사·등록자 일치·CI 단축명 처리.
+3. 남음: 실제 업무 폴더, 직원 본인의 정상 Orbit 연결, 실파일 및 직원 열람 검증. 운영 cold restart 안전 확인과 1대 동기화 전 전체 main 배포 보류.
+4. 검증: 합성 중첩/재시작/자리표시자/확장/온전히 내려받은 파일/실패 재시도 회귀 및 기존 업로더. 실제 OneDrive Files On-Demand와 직원 로그인 미검증.
+5. 주의: 파일명·실제 경로·계정 값 비공개. 이전 파일 귀속 변경과 자동 일괄 재전송을 하지 않는다.
+
+## 2026-11-23 해외 메신저(위챗·왓츠앱) 대화방 글 수신 통로 추가 (Claude)
+검색어: messenger-intake messenger_messages /api/messenger/import wechat whatsapp 위챗 왓츠앱 수입부 농장 대화방 수신
+1. 작업 위치: mindmap-viewer / 가지 feat/messenger-intake / 작업 폴더 mv-cld-messenger-intake.
+2. 완료: routes/messenger-intake.js 새로 만듦(POST /api/messenger/import · GET /messages · GET /rooms, 표 messenger_messages, 중복 제거 = channel + external_message_id). server.js 3줄(연결 + 조회 2종 관리자 잠금), routes/privacy.js 1줄(열람 기록 대상). 카톡 표·주소는 손대지 않음.
+3. 남은 일: 운영 PC 수집기(nenovakakao 수정안)가 승인·반영돼 첫 글이 들어오면 /api/messenger/rooms 로 건수 확인. 분석 쪽은 nenova-work-features 의 pull-messenger.js 가 읽는다.
+4. 검증: tests/unit/messenger-intake.test.js 9건 + 기존 kakao-import 2건 통과. 실제 운영 DB 에 표가 만들어지는지와 실제 글 수신은 미검증(첫 호출 때 표를 만든다).
+5. 주의: 수신 토큰은 카톡 수신과 같은 값을 쓴다(MESSENGER_IMPORT_TOKEN_SHA256 을 따로 주면 그 값). 되돌리기 = server.js 3줄·privacy.js 1줄·새 파일 2개 삭제(표는 남겨도 무해). 연결 목표: g01·g03 / 학습 반영: 있음
+
+## 2026-11-23 해외 메신저 수신: 관리자 토큰으로도 받기 + 시험 방 글 지우기 (Claude)
+검색어: messenger-intake adminOk test-rows TEST- 견본 시험 방 관리자 수신 끝에서 끝까지 시험
+1. 작업 위치: mindmap-viewer / 가지 feat/messenger-admin-import / 작업 폴더 mv-cld-messenger-admin-import.
+2. 완료: routes/messenger-intake.js — POST /api/messenger/import 가 수신 토큰 또는 관리자 토큰(server.js 의 _visionThumbAdminOk 판정)을 받는다. DELETE /api/messenger/test-rows(관리자만, 방 이름이 TEST- 로 시작하는 글만 삭제, 조건은 코드에 고정). server.js 1줄(adminOk 전달).
+3. 남은 일: 반영 뒤 견본 파일로 수집기 → 운영 주소 → 조회 → 분석 쪽 읽기까지 시험하고 시험 글 삭제.
+4. 검증: tests/unit/messenger-intake.test.js 11건 + kakao-import 2건 통과. 운영 주소 실제 시험은 반영 뒤.
+5. 주의: 수신 토큰이 운영 PC에만 있어 이 PC에서 운영 주소로 넣을 길이 없었던 것이 계기. 직원 데몬 토큰은 관리자 판정을 통과하지 못한다(검사 포함). 되돌리기 = 이 수정안 되돌림. 연결 목표: g01·g03 / 학습 반영: 있음
