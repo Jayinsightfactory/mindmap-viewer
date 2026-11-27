@@ -2625,3 +2625,9 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: ① 사장님 승인 뒤 본편 반영(main push = 즉시 배포) ② 지휘실(nenova-hq tools/checklist-reporter.cjs)이 그 두 주소를 헤더 없이 불러 「인증 실패」로 뜬다 — Authorization 한 줄 + ~/.orbit-config.json 토큰 읽기 필요 ③ /api/kakao/research는 숫자만 내보내 손대지 않음(필요하면 따로).
 4. 검증: node --check server.js, npx jest 전체 39묶음 407건 통과(실패 0). 로컬 기동 실제 호출 — 토큰 없이 chatrooms·stats·kakao-intel 401, ADMIN_TOKENS 토큰으로 200(DB 없는 로컬이라 «DB 없음» 응답까지), ?token= 200, 모르는 토큰 403, 원래 잠겨 있던 messages·vision/thumbnail 은 401 그대로. 지휘실 점검기 고침안은 가짜 서버로 «토큰 있으면 정상·없으면 인증 실패» 확인. 미검증: 배포 뒤 운영 호출과 카톡 워커·화면 동작.
 5. 주의: main push는 Railway 배포와 직원 PC 재시작을 부르므로 승인 전에는 합치지 않는다. 운영 DB 쓰기·원격 명령 없음. 연결 목표: g01·g03 / 학습 반영: 없음
+
+## 2026-11-28 카톡 시트 2호 전환 — 읽기를 2호로, 1호는 아카이브로 되돌림
+- 배경: 1호 `네노바 AI 학습 데이터`(1pXLVZ…)가 1천만 셀의 96.5%에 도달. 운영 PC(nenovakakao)는 #62 로 `GSHEET_TARGET_SPREADSHEET_ID` 만 바꿔 2호로 옮길 수 있게 되어 있는데, 이 저장소는 `routes/process-mining.js` 에 ID 가 박혀 있어 2호에 데이터가 쌓여도 화면에 안 나왔다.
+- 2호 `네노바 AI 학습 데이터 2호` = `1x7kGxLMOgHcf4_120vDXRa77-2Pi3VKXs2NlBe-4dAE` (35개 탭, 같은 헤더).
+- 변경: `src/kakao-sheet-target.js` 신규 → `resolveKakaoSheetIds()` 가 `[2호, 1호]` 를 돌려주고 `KAKAO_SHEET_ID`/`GOOGLE_SHEET_URL`/`KAKAO_ARCHIVE_SHEET_ID` 로 덮어쓸 수 있다. `_fetchKakaoSheetData` 와 `_fetchFullKakaoTabs` 는 2호에서 먼저 읽고 행이 없으면 1호에서 읽는다. 시트 진단 라우트의 SHEET_ID 도 같은 값 사용.
+- 검증: `tests/kakao-sheet-target.test.js`(jest), 운영 PC 쪽은 `.env` 의 `GSHEET_TARGET_SPREADSHEET_ID` 한 줄만 바꾸면 된다.
