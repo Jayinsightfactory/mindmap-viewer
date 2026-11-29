@@ -8950,7 +8950,8 @@ app.use('/api', createDataManagementRouter({ verifyToken, dbModule }));
 app.use('/api/issues', require('./routes/issue-predictor')({ getDb: dbModule.getDb }));
 
 // ─── Data Archive (데이터 보존 모니터 + 아카이브) ─────────────────────────────
-app.use('/api/data', require('./routes/data-archive')({ getDb: dbModule.getDb }));
+// [2026-11-29 보안] /export·/archive 는 관리자 전용으로 잠갔다(자격 판단은 src/admin-gate.js). /health 는 지휘실 점검용으로 열어 둔다.
+app.use('/api/data', require('./routes/data-archive')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
 
 // ─── Event Archiver (용량 초과 시 Drive 아카이브 + DB 삭제) ──────────────────
 const eventArchiver = (() => { try { return require('./src/event-archiver'); } catch(e) { console.warn('[archiver] 로드 실패:', e.message); return null; } })();
