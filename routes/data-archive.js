@@ -9,8 +9,21 @@
  */
 const express = require('express');
 
-function createDataArchiveRouter({ getDb }) {
+function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
   const router = express.Router();
+
+  // [2026-11-29 보안] 이 라우터는 자격 검사 없이 /api/data 에 붙어 있었다. 저장소가 공개라 주소도 공개이므로,
+  //   주소를 아는 사람이 직원 업무 기록을 내려받고(/export) 오래된 행을 통째로 지울(/archive) 수 있었다.
+  //   아래 두 주소는 관리자 전용으로 잠근다. adminCheck 를 넘기지 않으면 열지 않고 거부한다(배선 누락 시 새지 않게).
+  //   /health 는 지휘실 정기 점검(nenova-hq checklist-reporter)이 토큰 없이 부르므로 지금처럼 열어 둔다 — 용량·건수만 나온다.
+  async function _adminOnly(req, res, next) {
+    let code = 403;
+    try {
+      if (typeof adminCheck === 'function') code = await adminCheck(req);
+    } catch { code = 403; }
+    if (!code) return next();
+    return res.status(code === 401 ? 401 : 403).json({ error: code === 401 ? 'unauthorized' : 'admin only' });
+  }
 
   // GET /api/data/health — DB 용량 모니터링
   router.get('/health', async (req, res) => {
@@ -77,8 +90,8 @@ function createDataArchiveRouter({ getDb }) {
     }
   });
 
-  // POST /api/data/archive — 오래된 데이터 아카이브 (JSON 추출 후 DB 삭제)
-  router.post('/archive', async (req, res) => {
+  // POST /api/data/archive — 오래된 데이터 아카이브 (JSON 추출 후 DB 삭제) · 관리자 전용
+  router.post('/archive', _adminOnly, async (req, res) => {
     try {
       const db = getDb();
       if (!db?.query) return res.json({ error: 'DB not available' });
@@ -135,8 +148,8 @@ function createDataArchiveRouter({ getDb }) {
     }
   });
 
-  // GET /api/data/export — 전체 또는 기간별 데이터 JSON 내보내기 (삭제 없이)
-  router.get('/export', async (req, res) => {
+  // GET /api/data/export — 전체 또는 기간별 데이터 JSON 내보내기 (삭제 없이) · 관리자 전용
+  router.get('/export', _adminOnly, async (req, res) => {
     try {
       const db = getDb();
       if (!db?.query) return res.json({ error: 'DB not available' });
@@ -265,13 +278,15 @@ function createDataArchiveRouter({ getDb }) {
     }
   }
 
-  // 서버 시작 5분 후 첫 체크, 이후 6시간마다
-  setTimeout(() => {
-    _autoArchiveCheck();
-    setInterval(_autoArchiveCheck, CHECK_INTERVAL);
-  }, 5 * 60 * 1000);
+  // 서버 시작 5분 후 첫 체크, 이후 6시간마다 (시험에서는 autoSchedule:false 로 타이머를 끈다)
+  if (autoSchedule) {
+    setTimeout(() => {
+      _autoArchiveCheck();
+      setInterval(_autoArchiveCheck, CHECK_INTERVAL);
+    }, 5 * 60 * 1000);
 
-  console.log('[data-archive] 자동 스케줄러 시작 (6시간마다 체크, 75% 이상 시 자동 정리)');
+    console.log('[data-archive] 자동 스케줄러 시작 (6시간마다 체크, 75% 이상 시 자동 정리)');
+  }
 
   return router;
 }
