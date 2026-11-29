@@ -8006,26 +8006,25 @@ async function _runDailyMaintenance(trigger = 'auto') {
       summary.steps.diagnostics_purge = { ok: true, deleted: rowCount };
     } catch (e) { summary.steps.diagnostics_purge = { ok: false, error: e.message }; }
 
-    // Step: orbit_auth_tokens 누수 정리 — 오래된 미사용 session 토큰 배치 삭제(2026-11-10, docs/TOKEN_BLOAT_CLEANUP_DESIGN.md).
-    //   삭제 조건: type='session' AND last_used_at IS NULL AND created_at < 30일 전.
-    //   안전성 실측(2026-11-10): 활성 데몬 11명의 live 토큰은 전부 0~1일 전 발급 → 30일 조건에 안 걸려 삭제 제외.
-    //   api 토큰·사용흔적 토큰·최근 30일 토큰 보존. 전체 full-scan 정렬(기존 keep CTE)을 없애 인덱스(created_at)만 사용 → 새벽 DB 부하 최소.
+    // Step: orbit_auth_tokens 누수 정리 — 오래된 미사용 토큰 배치 삭제.
+    //   [2026-11-29 확장] session 만 지우던 조건에 api(데몬 설치) 토큰까지 넣되, api 는 60일·최근 사용 30일·
+    //   사용자별 최신 1개 보존으로 더 보수적으로 잡았다. 실제 규칙은 src/orbit-db-diet.js 한 곳에 있다.
+    //   실측(2026-11-10): 활성 데몬 11명의 live 토큰은 전부 0~1일 전 발급/사용 → 보존 조건에 걸린다.
     try {
-      let totalDeleted = 0;
-      const MAX_BATCHES = parseInt(process.env.TOKEN_CLEANUP_MAX_BATCHES || '10', 10); // 하루 최대 10*50k=500k(약 2주면 707만 소진)
-      for (let b = 0; b < MAX_BATCHES; b++) {
-        const { rowCount } = await pool.query(`
-          DELETE FROM orbit_auth_tokens
-          WHERE ctid IN (
-            SELECT ctid FROM orbit_auth_tokens
-            WHERE type = 'session' AND last_used_at IS NULL
-              AND created_at < NOW() - INTERVAL '30 days'
-            LIMIT 50000
-          )`);
-        totalDeleted += rowCount;
-        if (rowCount < 50000) break; // 더 지울 게 없음
-      }
-      summary.steps.auth_token_cleanup = { ok: true, deleted: totalDeleted };
+      const { runTokenCleanup } = require('./src/orbit-db-diet');
+      const r = await runTokenCleanup(pool, {
+        dryRun: false,
+        preview: false,
+        types: ['session', 'api'],
+        batchSize: 50000,
+        maxBatches: parseInt(process.env.TOKEN_CLEANUP_MAX_BATCHES || '10', 10), // 하루 최대 10*5만=50만
+        sleepSeconds: 0,
+        vacuum: false,
+        protectNewestPerUser: true,
+      });
+      summary.steps.auth_token_cleanup = r.skipped
+        ? { ok: false, skipped: true, reason: r.reason, error: r.error || null, deleted: 0 }
+        : { ok: true, deleted: r.deleted || 0, batches: r.batchesRun || 0 };
     } catch (e) { summary.steps.auth_token_cleanup = { ok: false, error: e.message }; }
 
 
@@ -8952,6 +8951,10 @@ app.use('/api/issues', require('./routes/issue-predictor')({ getDb: dbModule.get
 // ─── Data Archive (데이터 보존 모니터 + 아카이브) ─────────────────────────────
 // [2026-11-29 보안] /export·/archive 는 관리자 전용으로 잠갔다(자격 판단은 src/admin-gate.js). /health 는 지휘실 점검용으로 열어 둔다.
 app.use('/api/data', require('./routes/data-archive')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
+
+// ─── DB Diet (정크 토큰 · 파생 관계 · 화면 썸네일 Drive 이관) ────────────────
+// 모든 주소가 관리자 전용이고, 실행 함수의 기본값은 dryRun 이다. /api/data 뒤에 두어 경로가 겹치지 않는다.
+app.use('/api/data/diet', require('./routes/data-diet')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
 
 // ─── Event Archiver (용량 초과 시 Drive 아카이브 + DB 삭제) ──────────────────
 const eventArchiver = (() => { try { return require('./src/event-archiver'); } catch(e) { console.warn('[archiver] 로드 실패:', e.message); return null; } })();
