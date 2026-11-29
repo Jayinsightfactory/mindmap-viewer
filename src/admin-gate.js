@@ -45,6 +45,22 @@ function createAdminGate({ isMasterToken, isAdminToken, isAdminReqAsync } = {}) 
   return { check, middleware };
 }
 
+/**
+ * 관리자 판단 함수(adminCheck)만 있으면 되는 라우터용 미들웨어.
+ * adminCheck 를 넘기지 않았거나 예외가 나면 통과가 아니라 403 으로 떨어진다(fail-closed).
+ */
+function createCheckMiddleware(adminCheck) {
+  return async function adminOnly(req, res, next) {
+    let code = 403;
+    try {
+      if (typeof adminCheck === 'function') code = await adminCheck(req);
+    } catch { code = 403; }
+    if (!code) return next();
+    return res.status(code === 401 ? 401 : 403).json({ error: code === 401 ? 'unauthorized' : 'admin only' });
+  };
+}
+
 module.exports = createAdminGate;
 module.exports.createAdminGate = createAdminGate;
+module.exports.createCheckMiddleware = createCheckMiddleware;
 module.exports.tokenFrom = tokenFrom;

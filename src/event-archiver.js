@@ -292,14 +292,14 @@ function _postWithAuth(host, path, body, contentType, token) {
   });
 }
 
-async function _uploadJson(content, filename, folderId, token) {
-  const buf     = Buffer.from(typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+// 멀티파트 업로드 공통부 — JSON(gz) 아카이브와 썸네일(gzip) 아카이브가 같은 경로를 쓴다.
+function _uploadBuffer(buf, filename, folderId, token, contentType = 'application/json') {
   const boundary = 'ARC' + Date.now();
   const meta     = JSON.stringify({ name: filename, parents: [folderId] });
 
   const bodyParts = [
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n`,
-    `--${boundary}\r\nContent-Type: application/json\r\n\r\n`,
+    `--${boundary}\r\nContent-Type: ${contentType}\r\n\r\n`,
   ];
   const bodyBuf = Buffer.concat([
     Buffer.from(bodyParts.join('')),
@@ -334,6 +334,20 @@ async function _uploadJson(content, filename, folderId, token) {
     req.write(bodyBuf);
     req.end();
   });
+}
+
+async function _uploadJson(content, filename, folderId, token) {
+  const buf = Buffer.from(typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+  return _uploadBuffer(buf, filename, folderId, token, 'application/json');
+}
+
+// 업로드 검증용 — 올린 파일의 메타(크기·휴지통 여부)를 다시 읽는다.
+async function getDriveFileMeta(fileId, token) {
+  return _get(
+    'www.googleapis.com',
+    `/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,size,trashed&supportsAllDrives=true`,
+    token
+  );
 }
 
 async function _getArchiveFolder(monthKey) {
@@ -806,6 +820,11 @@ module.exports = {
   safeTextTimestampExpr,
   normalizeCutoffIso,
   isProtectedEvent,
+  // Drive 업로드 공통부 (db-diet 썸네일 아카이브가 재사용 — 중복 구현 금지)
+  getServiceAccountToken: _getToken,
+  ensureDriveFolder: _ensureFolder,
+  uploadDriveBuffer: _uploadBuffer,
+  getDriveFileMeta,
   _archiveUser,
   THRESHOLD,
   KEEP_DAYS,
