@@ -1182,11 +1182,23 @@ app.get('/api/daemon/nenova-ingest-config', async (req, res) => {
   res.json({ enabled: true, url, token, userId, userName, maxMB: 25, pollMin: 10 });
 });
 
-app.get('/api/daemon/drive-config', (req, res) => {
+// [2026-11-30 보안] 이 주소에는 자격 검사가 없어, 주소를 아는 누구나 서비스 계정 개인키(credentialsJson)를
+//   받아갈 수 있었다(저장소가 공개라 주소도 공개 — 무인증 200 실측). 이제 관리자이거나, 등록된 데몬
+//   (직원 PC 토큰)일 때만 설정을 준다. 데몬은 기동 때 Bearer <데몬 토큰>으로 부르므로 그대로 동작한다.
+//   - 무토큰 401 · 모르는 토큰 403 · 자격 판단이 예외로 깨져도 거부(fail-closed)
+app.get('/api/daemon/drive-config', async (req, res) => {
+  const { resolveDaemonDriveConfig, authenticateDaemonRequest } = require('./src/daemon-release');
+  let auth = null;
+  try {
+    auth = await authenticateDaemonRequest(req, { verifyTokenAsync: require('./src/auth').verifyTokenAsync });
+  } catch { auth = null; }
+  if (!auth) {
+    const raw = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(req.query.token || '').trim();
+    return res.status(raw ? 403 : 401).json({ enabled: false, reason: raw ? 'forbidden' : 'unauthorized' });
+  }
   // [2026-11-25] OOM 하드 가드: GDRIVE_SYNC_DISABLED=1|true 이면 무조건 enabled:false 반환해 직원 PC Drive 업로더 오작동 차단
   // [2026-06-17] Drive 전역 OFF — 서비스계정 quota 없어 403 무한재시도로 로그/자원 폭주.
   // 분석은 서버큐+CLI워커로 이전했으므로 Drive 업로드 불필요. enabled:false면 데몬이 uploader 미기동.
-  const { resolveDaemonDriveConfig } = require('./src/daemon-release');
   const result = resolveDaemonDriveConfig({
     env: process.env,
     driveDisabled: !!global._driveDisabled,
@@ -1196,9 +1208,8 @@ app.get('/api/daemon/drive-config', (req, res) => {
 });
 
 // [2026-06-17] Drive 업로드 전역 ON/OFF (403 폭주 차단) — orbit_ 토큰, PG 영속
-app.post('/api/admin/drive-toggle', async (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!token.startsWith('orbit_')) return res.status(401).json({ error: 'orbit token required' });
+// [2026-11-30 보안] 종전에는 'orbit_' 로 시작하는지만 봤다 — 그 문자열은 누구나 만들 수 있어 사실상 무인증이었다.
+app.post('/api/admin/drive-toggle', _adminGate.middleware, async (req, res) => {
   global._driveDisabled = (req.body?.enabled === false);
   try {
     const _pool = dbModule.getDb ? dbModule.getDb() : null;
@@ -1212,9 +1223,8 @@ app.post('/api/admin/drive-toggle', async (req, res) => {
 });
 
 // ─── Drive 폴더ID 오버라이드 (Railway 환경변수 우회) ────────────────────────────
-app.post('/api/admin/drive-folder-override', async (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!token.startsWith('orbit_')) return res.status(401).json({ error: 'orbit token required' });
+// [2026-11-30 보안] 'orbit_' 접두사만 확인하던 것을 관리자 확인으로 바꾼다(위 drive-toggle 과 같은 이유).
+app.post('/api/admin/drive-folder-override', _adminGate.middleware, async (req, res) => {
   const { folderId } = req.body;
   if (!folderId) return res.status(400).json({ error: 'folderId required' });
   if (!global._driveConfigOverride) global._driveConfigOverride = {};
@@ -1243,7 +1253,8 @@ app.post('/api/admin/drive-folder-override', async (req, res) => {
 });
 
 // ─── 일회성: Drive 폴더를 개인 계정에 공유 ───────────────────────────────────
-app.post('/api/admin/share-drive-folder', async (req, res) => {
+// [2026-11-30 보안] 자격 검사가 없어, 누구나 임의 이메일에 캡처 폴더 쓰기 권한을 줄 수 있었다.
+app.post('/api/admin/share-drive-folder', _adminGate.middleware, async (req, res) => {
   try {
     const saJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
     const folderId = process.env.GOOGLE_DRIVE_CAPTURES_FOLDER_ID;

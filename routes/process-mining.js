@@ -1807,8 +1807,9 @@ function createProcessMining({ getDb, reportSheet }) {
     if (req.query.rawdebug) {
       try {
         _cachedCred = null; // 캐시 무효화
-        const cfg = await _internalGet(`http://localhost:${process.env.PORT || 4747}/api/daemon/drive-config`);
-        const raw = cfg?.credentialsJson || '';
+        // [2026-11-30 보안] /api/daemon/drive-config 는 이제 관리자·데몬 자격이 있어야 열린다(무토큰 401).
+        // 서버 자신은 이미 환경변수를 들고 있으므로 HTTP 왕복 대신 그대로 읽는다.
+        const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '';
         const pkMatch = raw.match(/"private_key"\s*:\s*"([^"]*)"/);
         const pkVal = pkMatch ? pkMatch[1] : '(no match)';
         return res.json({
@@ -2824,10 +2825,9 @@ async function _parseServiceAccountJson() {
     }
   } catch {}
 
-  // 폴백: 내부 drive-config API에서 가져와서 직접 파싱
-  const cfg = await _internalGet(`http://localhost:${process.env.PORT || 4747}/api/daemon/drive-config`);
-  if (!cfg?.credentialsJson) throw new Error('drive-config 없음');
-  const raw = cfg.credentialsJson;
+  // 폴백: 서버 환경변수에서 직접 파싱 (2026-11-30 — 내부 HTTP 왕복 제거, drive-config 는 자격 필요)
+  const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '';
+  if (!raw) throw new Error('drive-config 없음');
 
   // Railway의 리터럴 \n 을 실제 줄바꿈으로 변환
   // Step 1: private_key 블록을 임시 치환

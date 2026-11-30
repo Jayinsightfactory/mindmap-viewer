@@ -695,6 +695,135 @@ async function archiveThumbnails(pool, options = {}) {
   return summary;
 }
 
+// ── ③-b 서버가 직접 올릴 수 없을 때: 바깥 업로더(gog CLI 등)와 주고받는 두 걸음 ──────────
+// 왜: 이 서버의 서비스 계정은 Drive 용량이 0 이라 업로드가 403 으로 막힌다(2026-11-30 실측).
+//     그때는 운영자 본인 계정으로 올린 뒤, 올린 결과를 confirm 으로 돌려준다.
+//     안전 계약은 ③ 과 같다 — 업로드 증거(파일 id) 없는 confirm 은 아무 행도 비우지 않는다.
+
+const THUMB_PAGE_DEFAULTS = Object.freeze({ keepDays: 3, limit: 50, afterTs: null, afterId: null });
+const THUMB_CONFIRM_MAX = 500;
+
+/**
+ * 페이지 하나를 내보낸다. 썸네일(base64)을 그대로 싣고, (timestamp, id) 오름차순 커서로 이어 읽는다.
+ * 커서 비교와 정렬을 같은 글자 순서로 맞추므로 빠지거나 겹치는 행이 없다.
+ */
+async function listThumbnailPage(pool, options = {}) {
+  const o = _opts(THUMB_PAGE_DEFAULTS, options);
+  const limit = Math.min(Math.max(parseInt(o.limit, 10) || THUMB_PAGE_DEFAULTS.limit, 1), 200);
+  const el = thumbnailEligibilitySql({ cutoffIso: isoDaysAgo(o.keepDays) });
+  const params = [...el.params];
+  let where = el.where;
+  if (o.afterTs) {
+    params.push(String(o.afterTs), String(o.afterId || ''));
+    where += `\n      AND (e.timestamp, e.id) > ($2::text, $3::text)`;
+  }
+  params.push(limit + 1); // 하나 더 읽어 '뒤가 남았는지'를 안다
+  const { rows } = await pool.query(
+    `SELECT e.id, e.user_id, e.timestamp,
+            e.data_json->>'thumbnail' AS thumbnail,
+            pg_column_size(e.data_json->'thumbnail') AS thumb_bytes
+       FROM events e
+      WHERE ${where}
+      ORDER BY e.timestamp ASC, e.id ASC
+      LIMIT $${params.length}`,
+    params
+  );
+  const list = rows || [];
+  const hasMore = list.length > limit;
+  const page = hasMore ? list.slice(0, limit) : list;
+  const last = page[page.length - 1] || null;
+  return {
+    target: 'thumbnails',
+    mode: 'page',
+    keepDays: o.keepDays,
+    count: page.length,
+    bytes: page.reduce((s, r) => s + Number(r.thumb_bytes || 0), 0),
+    hasMore,
+    nextCursor: hasMore && last ? { afterTs: last.timestamp, afterId: last.id } : null,
+    rows: page.map((r) => ({
+      id: r.id,
+      userId: r.user_id,
+      timestamp: r.timestamp,
+      thumbnailBytes: Number(r.thumb_bytes || 0),
+      thumbnail: r.thumbnail,
+    })),
+  };
+}
+
+/**
+ * 바깥 업로더가 "이 행들을 이 파일로 올렸다"고 돌려줄 때 DB 에서 썸네일만 뺀다.
+ *   - 파일 id 가 없으면 400(아무것도 비우지 않는다).
+ *   - ids 와 bytes 길이가 다르면 거부(엉뚱한 행에 표식을 남기지 않는다).
+ *   - 썸네일이 이미 없는 행은 건드리지 않는다(그 사이 다른 경로가 지운 행을 덮지 않게).
+ */
+async function confirmThumbnailArchive(pool, options = {}) {
+  const ids = Array.isArray(options.ids) ? options.ids.map((v) => String(v || '').trim()).filter(Boolean) : [];
+  const bytes = Array.isArray(options.bytes) ? options.bytes.map((v) => Number(v || 0)) : [];
+  const driveFileId = String(options.driveFileId || '').trim();
+  const out = {
+    target: 'thumbnails',
+    mode: 'confirm',
+    driveFileId: driveFileId || null,
+    requested: ids.length,
+    updated: 0,
+    archivedBytes: 0,
+    skipped: 0,
+    missingIds: [],
+  };
+
+  if (!driveFileId) return { ...out, skipped: true, reason: 'drive_file_id_required' };
+  if (ids.length === 0 || ids.length !== bytes.length) return { ...out, skipped: true, reason: 'ids_bytes_mismatch' };
+  if (ids.length > THUMB_CONFIRM_MAX) return { ...out, skipped: true, reason: 'too_many_rows' };
+  if (ids.some((id) => id.length > 200) || new Set(ids).size !== ids.length) {
+    return { ...out, skipped: true, reason: 'bad_ids' };
+  }
+
+  await ensureArchiveLogTable(pool);
+  const archivedAt = new Date().toISOString();
+  const { rows } = await pool.query(
+    `UPDATE events e
+        SET data_json = ((e.data_json - 'thumbnail') || jsonb_build_object(
+              'thumbnail_archived', true,
+              'thumbnail_archive_file', $2::text,
+              'thumbnail_archived_at', $3::text,
+              'thumbnail_bytes', t.bytes))
+       FROM (SELECT unnest($1::text[]) AS id, unnest($4::bigint[]) AS bytes) t
+      WHERE e.id = t.id
+        AND e.data_json->>'thumbnail' IS NOT NULL
+      RETURNING t.bytes`,
+    [ids, driveFileId, archivedAt, bytes]
+  );
+
+  out.updated = Number(rows?.length || 0);
+  out.archivedBytes = (rows || []).reduce((s, r) => s + Number(r.bytes || 0), 0);
+  out.skipped = out.requested - out.updated;
+
+  if (out.skipped > 0) {
+    // 왜 못 비웠는지(이미 없음/이미 아카이브됨/없는 행)만 작게 확인한다.
+    const { rows: miss } = await pool.query(
+      `SELECT e.id FROM events e
+        WHERE e.id = ANY($1::text[])
+          AND (e.data_json->>'thumbnail' IS NULL OR COALESCE(e.data_json->>'thumbnail_archived', '') = 'true')`,
+      [ids]
+    ).catch(() => ({ rows: [] }));
+    out.missingIds = (miss || []).map((r) => r.id);
+  }
+
+  await _logGroup(pool, {
+    userId: options.userId || null,
+    day: options.day || null,
+    rowCount: out.updated,
+    thumbBytes: out.archivedBytes,
+    gzBytes: Number(options.gzBytes || 0),
+    fileName: options.fileName || null,
+    driveFile: driveFileId,
+    status: out.updated === out.requested ? 'success' : (out.updated > 0 ? 'partial' : 'failed'),
+    error: out.updated === out.requested ? null : `updated ${out.updated}/${out.requested}`,
+  });
+
+  return out;
+}
+
 /**
  * 되돌리기 — Drive 에 올렸던 아카이브(로컬로 내려받은 .json.gz)의 썸네일을 DB 에 되살린다.
  * data_json 의 다른 키(분석 텍스트·workflow…)는 그대로 두고 'thumbnail' 만 다시 붙인다.
@@ -832,6 +961,8 @@ module.exports = {
   TOKEN_DEFAULTS,
   RELATION_DEFAULTS,
   THUMBNAIL_DEFAULTS,
+  THUMB_PAGE_DEFAULTS,
+  THUMB_CONFIRM_MAX,
   RECLAIM_TABLES,
   PROTECTED_DATA_FLAGS,
   isoDaysAgo,
@@ -852,6 +983,8 @@ module.exports = {
   rebuildRelationWindow,
   planThumbnailArchive,
   archiveThumbnails,
+  listThumbnailPage,
+  confirmThumbnailArchive,
   restoreThumbnails,
   buildArchivePayload,
   ensureArchiveLogTable,
