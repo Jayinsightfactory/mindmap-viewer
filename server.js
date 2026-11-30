@@ -7889,10 +7889,11 @@ async function _tableExists(pool, tableName) {
 
 async function _getPgUsage(pool) {
   try {
-    const limitMB = parseInt(process.env.PG_SIZE_LIMIT_MB || '1024', 10);
+    // [2026-11-30] 1,024MB 하드코딩 → 플랜 실제 볼륨(DB_LIMIT_MB, 기본 Pro 50GB). src/db-limit.js 참고.
+    const { limitMB, source: limitSource } = require('./src/db-limit').getDbLimit();
     const { rows } = await pool.query(`SELECT pg_database_size(current_database()) AS bytes`);
     const sizeMB = Math.round((Number(rows[0]?.bytes || 0) / 1024 / 1024) * 10) / 10;
-    return { sizeMB, limitMB, usagePct: limitMB > 0 ? Math.round((sizeMB / limitMB) * 100) : null };
+    return { sizeMB, limitMB, limitSource, usagePct: limitMB > 0 ? Math.round((sizeMB / limitMB) * 100) : null };
   } catch (e) {
     return { error: e.message };
   }
@@ -8984,6 +8985,10 @@ app.use('/api/data', require('./routes/data-archive')({ getDb: dbModule.getDb, a
 // ─── DB Diet (정크 토큰 · 파생 관계 · 화면 썸네일 Drive 이관) ────────────────
 // 모든 주소가 관리자 전용이고, 실행 함수의 기본값은 dryRun 이다. /api/data 뒤에 두어 경로가 겹치지 않는다.
 app.use('/api/data/diet', require('./routes/data-diet')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
+
+// ─── DB Maintenance (표 재작성 = VACUUM FULL, 쓰기 잠금) ─────────────────────
+// [2026-11-30] 행 삭제로는 파일이 줄지 않는다. 재작성은 그 표에 쓰기 잠금을 걸므로 새벽 창에서만 허용한다.
+app.use('/api/admin/db-maintenance', require('./routes/db-maintenance')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
 
 // ─── Event Archiver (용량 초과 시 Drive 아카이브 + DB 삭제) ──────────────────
 const eventArchiver = (() => { try { return require('./src/event-archiver'); } catch(e) { console.warn('[archiver] 로드 실패:', e.message); return null; } })();

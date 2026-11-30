@@ -8,6 +8,7 @@
  * - 분석에 필요한 데이터는 항상 보존
  */
 const express = require('express');
+const { getDbLimit } = require('../src/db-limit');
 
 function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
   const router = express.Router();
@@ -46,7 +47,9 @@ function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
       const dbBytes = parseInt(sizeRes.rows[0]?.bytes || 0);
       const dbMB = Math.round(dbBytes / 1024 / 1024);
       const totalEvents = parseInt(countRes.rows[0]?.total || 0);
-      const limitMB = 1024; // Railway 1GB
+      // [2026-11-30] 1,024MB 는 지금 플랜의 실제 볼륨이 아니라 코드에 박힌 옛 가정값이었다.
+      //   DB_LIMIT_MB(운영 환경변수)로 실제 플랜 용량을 쓴다. 출처도 함께 내보낸다.
+      const { limitMB, source: limitSource } = getDbLimit();
       const usagePct = Math.round(dbMB / limitMB * 100);
 
       // 일일 평균 증가량 계산
@@ -64,6 +67,7 @@ function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
         database: {
           sizeMB: dbMB,
           limitMB,
+          limitSource,
           usagePct,
           totalEvents,
         },
@@ -202,13 +206,18 @@ function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
       const sizeRes = await db.query(`SELECT pg_database_size('railway') as bytes`);
       const dbBytes = parseInt(sizeRes.rows[0]?.bytes || 0);
       const dbMB = dbBytes / 1024 / 1024;
-      const limitMB = 1024;
+      const { limitMB, source: limitSource } = getDbLimit();
       const usage = dbMB / limitMB;
 
-      console.log(`[data-archive] 자동 체크: ${Math.round(dbMB)}MB / ${limitMB}MB (${Math.round(usage * 100)}%)`);
+      console.log(`[data-archive] 자동 체크: ${Math.round(dbMB)}MB / ${limitMB}MB (${Math.round(usage * 100)}%, 한도 출처=${limitSource})`);
+
+      // [2026-11-30] 크기와 무관하게 보관 기간(90일) 정리는 매 회차 실행한다.
+      //   예전에는 크기 초과일 때만 지웠고, 기준값이 틀려 항상 초과라 항상 지웠다. 두 동작을 분리한다.
+      //   삭제 대상은 "Drive 백업이 검증된(archive_log.drive_file) 구간"뿐이다(event-archiver 가드).
+      await runRetention(db, limitMB);
 
       if (usage < ARCHIVE_THRESHOLD) {
-        console.log(`[data-archive] 정상 범위 — 아카이브 불필요`);
+        console.log(`[data-archive] 크기 정상 범위(${Math.round(usage * 100)}%) — 크기 기반 정리는 건너뜀`);
         return;
       }
 
@@ -262,12 +271,6 @@ function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
         return;
       }
 
-      // [2026-11-20 하드 가드] 90일 이전 원본 events 는 archive_log.drive_file IS NOT NULL 백업이 검증된 구간만 삭제
-      const { deleteVerifiedArchivedEvents } = require('../src/event-archiver');
-      const cutoff90Iso = new Date(Date.now() - ARCHIVE_KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
-      const guardRes = await deleteVerifiedArchivedEvents(db, cutoff90Iso, { tag: 'data-archive' });
-      console.log(`[data-archive] ${ARCHIVE_KEEP_DAYS}일 이전 아카이브: ${guardRes.deleted}건 삭제 (skipped=${guardRes.skipped}, reason=${guardRes.reason || 'ok'})`);
-
       // 최종 상태
       const finalRes = await db.query(`SELECT pg_database_size('railway') as bytes`);
       const finalMB = parseInt(finalRes.rows[0]?.bytes || 0) / 1024 / 1024;
@@ -275,6 +278,20 @@ function createDataArchiveRouter({ getDb, adminCheck, autoSchedule = true }) {
 
     } catch (err) {
       console.error(`[data-archive] 자동 체크 에러:`, err.message);
+    }
+  }
+
+  // 보관 기간 정리 — 크기와 무관. 90일 이전 원본 events 중 Drive 백업이 검증된 구간만 지운다(하드 가드).
+  async function runRetention(db, limitMB) {
+    try {
+      const { deleteVerifiedArchivedEvents } = require('../src/event-archiver');
+      const cutoff90Iso = new Date(Date.now() - ARCHIVE_KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      const guardRes = await deleteVerifiedArchivedEvents(db, cutoff90Iso, { tag: 'data-archive' });
+      console.log(`[data-archive] ${ARCHIVE_KEEP_DAYS}일 보관 정리: ${guardRes.deleted}건 삭제 (skipped=${guardRes.skipped}, reason=${guardRes.reason || 'ok'})`);
+      return guardRes;
+    } catch (e) {
+      console.error('[data-archive] 보관 정리 실패:', e.message);
+      return { deleted: 0, skipped: true, reason: e.message };
     }
   }
 
