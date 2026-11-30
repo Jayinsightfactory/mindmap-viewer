@@ -421,6 +421,24 @@ app.set('trust proxy', 1);
 const server = http.createServer(app);
 const wss    = new WebSocket.Server({ server });
 
+// [2026-11-30 보안] `orbit_` 접두사만 확인하던 12개 주소(화면 원문·스풀·시트 이슈)에
+//   "등록된 토큰인지"를 확인하는 문을 세운다. 기본은 observe(통과+기록)이고 ORBIT_TOKEN_MODE=enforce 로 잠근다.
+//   바로 잠그면 등록되지 않은 옛 토큰으로 도는 데몬이 끊기므로, 관찰 → 카나리 1대 → 강제 순서를 따른다.
+const _orbitTokenGuard = require('./src/orbit-token-guard').createOrbitTokenGuard({
+  getPool: () => dbModule.getDb(),
+  env: process.env,
+});
+app.use(require('./src/orbit-token-guard').ORBIT_TOKEN_PATHS, _orbitTokenGuard.middleware);
+_orbitTokenGuard.startAutoFlush();
+
+// 관찰 결과 보기(관리자) — ?flush=1 이면 지금까지의 집계를 표에 남기고 보여준다.
+app.get('/api/admin/orbit-token-observation', _adminGate.middleware, async (req, res) => {
+  try {
+    if (String(req.query.flush || '') === '1') await _orbitTokenGuard.flush();
+    res.json(_orbitTokenGuard.summary());
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ─── CORS — 동일 도메인 + Railway 프로덕션 ──────────────────────────────────
 // 허용 도메인 목록은 config/environment.js → CORS_ALLOWED_ORIGINS
 app.use((req, res, next) => {
