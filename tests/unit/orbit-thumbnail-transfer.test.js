@@ -76,6 +76,44 @@ describe('썸네일 페이지 내보내기 — 읽기만, 커서로 이어 읽�
   });
 });
 
+describe('후보 목록(ids) + id 로 원본 가져오기 — 훑기를 페이지마다 되풀이하지 않는다', () => {
+  test('목록은 썸네일 없이 id·사용자·시각·바이트만 주고, limit+1 로 잘림을 안다', async () => {
+    const rows = [
+      { id: 'a', user_id: 'u1', timestamp: '2026-11-20T00:00:00.000Z', thumb_bytes: 10 },
+      { id: 'b', user_id: 'u1', timestamp: '2026-11-20T01:00:00.000Z', thumb_bytes: 20 },
+      { id: 'c', user_id: 'u1', timestamp: '2026-11-20T02:00:00.000Z', thumb_bytes: 30 },
+    ];
+    const { pool, calls } = makePool(() => ({ rows }));
+    const out = await diet.listThumbnailIds(pool, { keepDays: 3, limit: 2 });
+    expect(out.count).toBe(2);
+    expect(out.truncated).toBe(true);
+    expect(out.bytes).toBe(30);
+    expect(out.ids[0]).toEqual({ id: 'a', userId: 'u1', timestamp: '2026-11-20T00:00:00.000Z', thumbnailBytes: 10 });
+    const sql = calls[0].sql;
+    expect(sql).toContain("e.type = 'screen.analyzed'");
+    expect(sql).not.toContain("->>'thumbnail' AS thumbnail");
+    expect(calls[0].params[calls[0].params.length - 1]).toBe(3);
+  });
+
+  test('원본 가져오기는 PK(id)로만 조회하고, 200행을 넘기면 거부한다', async () => {
+    const { pool, calls } = makePool(() => ({ rows: [{ id: 'a', user_id: 'u', timestamp: 't', thumbnail: 'AAA', thumb_bytes: 10 }] }));
+    const one = await diet.fetchThumbnails(pool, { ids: ['a', 'b'] });
+    expect(one).toMatchObject({ requested: 2, count: 1, bytes: 10 });
+    expect(calls[0].sql).toContain('WHERE e.id = ANY($1::text[])');
+    expect(calls[0].params[0]).toEqual(['a', 'b']);
+
+    const ids = Array.from({ length: 201 }, (_, i) => 'e' + i);
+    const tooMany = await diet.fetchThumbnails(pool, { ids });
+    expect(tooMany).toMatchObject({ skipped: true, reason: 'too_many_ids', count: 0 });
+  });
+
+  test('빈 id 목록은 DB 를 부르지 않는다', async () => {
+    const { pool, calls } = makePool(() => ({ rows: [] }));
+    expect(await diet.fetchThumbnails(pool, { ids: [] })).toMatchObject({ requested: 0, count: 0 });
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('썸네일 비우기 확인 — 증거(Drive 파일 id) 없이는 0건', () => {
   test('파일 id 가 없으면 UPDATE 를 하지 않는다', async () => {
     const { pool, calls } = makePool(() => ({ rows: [] }));
@@ -171,15 +209,19 @@ describe('/api/data/diet/thumbnails/{page,confirm} — 관리자 전용', () => 
 
   const stub = {
     listThumbnailPage: async () => ({ target: 'thumbnails', count: 0, rows: [], hasMore: false, nextCursor: null }),
+    listThumbnailIds: async () => ({ target: 'thumbnails', count: 0, ids: [] }),
+    fetchThumbnails: async () => ({ target: 'thumbnails', requested: 0, count: 0, rows: [] }),
     confirmThumbnailArchive: async (_db, opts) => (opts.driveFileId
       ? { target: 'thumbnails', updated: 0, requested: 0 }
       : { target: 'thumbnails', skipped: true, reason: 'drive_file_id_required', updated: 0 }),
   };
 
-  test('토큰이 없으면 페이지 내보내기도 확인도 401', async () => {
+  test('토큰이 없으면 목록·원본·확인 모두 401', async () => {
     const srv = await startServer(stub);
     try {
       expect((await call(srv, { path: '/api/data/diet/thumbnails/page' })).status).toBe(401);
+      expect((await call(srv, { path: '/api/data/diet/thumbnails/ids' })).status).toBe(401);
+      expect((await call(srv, { method: 'POST', path: '/api/data/diet/thumbnails/fetch', body: { ids: ['a'] } })).status).toBe(401);
       expect((await call(srv, { method: 'POST', path: '/api/data/diet/thumbnails/confirm', body: { ids: ['a'], bytes: [1], driveFileId: 'F' } })).status).toBe(401);
     } finally { await new Promise((r) => srv.close(r)); }
   });
