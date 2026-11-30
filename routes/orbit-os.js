@@ -137,12 +137,16 @@ function createOrbitOS({ getDb }) {
           bankSecurity: parseInt(issues.bank_security) || 0,
           idleUsersNow: parseInt(issues.idle_users_now) || 0,
         },
-        database: {
-          sizeMB: dbMB,
-          limitMB: 1024,
-          usagePct: Math.round(dbMB / 1024 * 100),
-          totalEvents: parseInt(dbHealth.total_events) || 0,
-        },
+        database: (() => {
+          const { limitMB, source: limitSource } = require('../src/db-limit').getDbLimit();
+          return {
+            sizeMB: dbMB,
+            limitMB,
+            limitSource,
+            usagePct: limitMB > 0 ? Math.round(dbMB / limitMB * 100) : null,
+            totalEvents: parseInt(dbHealth.total_events) || 0,
+          };
+        })(),
         recentParsedOrders: parsedRes.rows,
         currentWork: recentRes.rows.reduce((acc, r) => {
           if (!acc[r.user_id]) acc[r.user_id] = r.current_work;

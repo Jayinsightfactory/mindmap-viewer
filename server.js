@@ -7871,10 +7871,11 @@ async function _tableExists(pool, tableName) {
 
 async function _getPgUsage(pool) {
   try {
-    const limitMB = parseInt(process.env.PG_SIZE_LIMIT_MB || '1024', 10);
+    // [2026-11-30] 1,024MB 하드코딩 → 플랜 실제 볼륨(DB_LIMIT_MB, 기본 Pro 50GB). src/db-limit.js 참고.
+    const { limitMB, source: limitSource } = require('./src/db-limit').getDbLimit();
     const { rows } = await pool.query(`SELECT pg_database_size(current_database()) AS bytes`);
     const sizeMB = Math.round((Number(rows[0]?.bytes || 0) / 1024 / 1024) * 10) / 10;
-    return { sizeMB, limitMB, usagePct: limitMB > 0 ? Math.round((sizeMB / limitMB) * 100) : null };
+    return { sizeMB, limitMB, limitSource, usagePct: limitMB > 0 ? Math.round((sizeMB / limitMB) * 100) : null };
   } catch (e) {
     return { error: e.message };
   }
