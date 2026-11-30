@@ -759,6 +759,66 @@ async function listThumbnailPage(pool, options = {}) {
 }
 
 /**
+ * 후보 목록(작은 튜플)만 한 번에 뽑는다. 썸네일 바이트는 넣지 않는다.
+ * 왜 따로 두나: events 에는 (type, thumbnail) 인덱스가 없어 조건에 맞는 행을 고르려면 매번 넓은 구간을
+ *   훑는다(2026-11-30 실측 — 페이지마다 30~100초). 목록을 한 번 만들고 id 로 한 페이지씩 가져오면
+ *   같은 훑기를 페이지 수만큼 되풀이하지 않는다.
+ */
+async function listThumbnailIds(pool, options = {}) {
+  const o = _opts({ keepDays: 3, limit: 50000 }, options);
+  const limit = Math.min(Math.max(parseInt(o.limit, 10) || 50000, 1), 50000);
+  const el = thumbnailEligibilitySql({ cutoffIso: isoDaysAgo(o.keepDays) });
+  const { rows } = await pool.query(
+    `SELECT e.id, e.user_id, e.timestamp,
+            pg_column_size(e.data_json->'thumbnail') AS thumb_bytes
+       FROM events e
+      WHERE ${el.where}
+      ORDER BY e.timestamp ASC, e.id ASC
+      LIMIT $2`,
+    [...el.params, limit + 1]
+  );
+  const list = rows || [];
+  const out = list.slice(0, limit);
+  return {
+    target: 'thumbnails',
+    mode: 'ids',
+    keepDays: o.keepDays,
+    count: out.length,
+    truncated: list.length > limit, // 잘렸으면 keepDays 를 줄이거나 다시 호출해 이어서 받는다
+    bytes: out.reduce((s, r) => s + Number(r.thumb_bytes || 0), 0),
+    ids: out.map((r) => ({ id: r.id, userId: r.user_id, timestamp: r.timestamp, thumbnailBytes: Number(r.thumb_bytes || 0) })),
+  };
+}
+
+/**
+ * id 목록으로 썸네일 원본만 가져온다(PK 조회). 한 번에 200행까지.
+ * 이미 비워졌거나 사라진 id 는 조용히 빠진다 — 호출자가 '요청 수 = 받은 수'로 확인해야 한다.
+ */
+async function fetchThumbnails(pool, options = {}) {
+  const ids = Array.isArray(options.ids) ? options.ids.map((v) => String(v || '').trim()).filter(Boolean) : [];
+  if (ids.length === 0) return { target: 'thumbnails', mode: 'fetch', requested: 0, count: 0, rows: [] };
+  if (ids.length > 200) return { target: 'thumbnails', mode: 'fetch', requested: ids.length, skipped: true, reason: 'too_many_ids', count: 0, rows: [] };
+  const { rows } = await pool.query(
+    `SELECT e.id, e.user_id, e.timestamp,
+            e.data_json->>'thumbnail' AS thumbnail,
+            pg_column_size(e.data_json->'thumbnail') AS thumb_bytes
+       FROM events e
+      WHERE e.id = ANY($1::text[])
+        AND e.data_json->>'thumbnail' IS NOT NULL`,
+    [ids]
+  );
+  const list = rows || [];
+  return {
+    target: 'thumbnails',
+    mode: 'fetch',
+    requested: ids.length,
+    count: list.length,
+    bytes: list.reduce((s, r) => s + Number(r.thumb_bytes || 0), 0),
+    rows: list.map((r) => ({ id: r.id, userId: r.user_id, timestamp: r.timestamp, thumbnailBytes: Number(r.thumb_bytes || 0), thumbnail: r.thumbnail })),
+  };
+}
+
+/**
  * 바깥 업로더가 "이 행들을 이 파일로 올렸다"고 돌려줄 때 DB 에서 썸네일만 뺀다.
  *   - 파일 id 가 없으면 400(아무것도 비우지 않는다).
  *   - ids 와 bytes 길이가 다르면 거부(엉뚱한 행에 표식을 남기지 않는다).
@@ -992,6 +1052,8 @@ module.exports = {
   planThumbnailArchive,
   archiveThumbnails,
   listThumbnailPage,
+  listThumbnailIds,
+  fetchThumbnails,
   confirmThumbnailArchive,
   restoreThumbnails,
   buildArchivePayload,

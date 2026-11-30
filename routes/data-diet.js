@@ -6,7 +6,9 @@
  *   POST /api/data/diet/tokens        정크 토큰 배치 삭제        (기본 dryRun=true)
  *   POST /api/data/diet/relations     오래된 파생 관계 정리      (기본 dryRun=true, ?rebuild=1)
  *   POST /api/data/diet/thumbnails    썸네일 Drive 이관 후 비우기 (기본 dryRun=true)
- *   GET  /api/data/diet/thumbnails/page    썸네일 원본 페이지 내보내기 (바깥 업로더용, 읽기만)
+ *   GET  /api/data/diet/thumbnails/ids     후보 목록(작은 튜플) 한 번에 — 바깥 업로더의 첫 걸음
+ *   POST /api/data/diet/thumbnails/fetch   id 목록으로 썸네일 원본만(PK 조회, ≤200행)
+ *   GET  /api/data/diet/thumbnails/page    썸네일 원본 페이지 내보내기 (앞의 둘이 느릴 때 대안)
  *   POST /api/data/diet/thumbnails/confirm 바깥 업로더가 올린 결과로 썸네일 비우기 (파일 id 필수)
  *   POST /api/data/diet/reclaim       비잠금 VACUUM + 공간 회수 안내 (기본 dryRun=true)
  *
@@ -137,6 +139,33 @@ function createDataDietRouter({ getDb, adminCheck, diet } = {}) {
         afterId: q(req, 'afterId') || null,
       });
       res.json({ ok: true, ...out });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 후보 목록은 한 번만 싸게 받고(썸네일 없이), 원본은 id 로 페이지씩 가져온다.
+  //   events 에 (type, thumbnail) 인덱스가 없어서, 조건을 매 페이지 다시 훑으면 30~100초씩 걸린다(2026-11-30 실측).
+  router.get('/thumbnails/ids', async (req, res) => {
+    const db = pool(res);
+    if (!db) return;
+    try {
+      const out = await mod.listThumbnailIds(db, {
+        keepDays: toInt(q(req, 'keepDays'), undefined, 1, 3650),
+        limit: toInt(q(req, 'limit'), undefined, 1, 50000),
+      });
+      res.json({ ok: true, ...out });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  router.post('/thumbnails/fetch', async (req, res) => {
+    const db = pool(res);
+    if (!db) return;
+    try {
+      const out = await mod.fetchThumbnails(db, { ids: (req.body || {}).ids });
+      res.status(out.skipped ? 400 : 200).json({ ok: !out.skipped, ...out });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
