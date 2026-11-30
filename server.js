@@ -8967,6 +8967,10 @@ app.use('/api/data', require('./routes/data-archive')({ getDb: dbModule.getDb, a
 // 모든 주소가 관리자 전용이고, 실행 함수의 기본값은 dryRun 이다. /api/data 뒤에 두어 경로가 겹치지 않는다.
 app.use('/api/data/diet', require('./routes/data-diet')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
 
+// ─── DB Maintenance (표 재작성 = VACUUM FULL, 쓰기 잠금) ─────────────────────
+// [2026-11-30] 행 삭제로는 파일이 줄지 않는다. 재작성은 그 표에 쓰기 잠금을 걸므로 새벽 창에서만 허용한다.
+app.use('/api/admin/db-maintenance', require('./routes/db-maintenance')({ getDb: dbModule.getDb, adminCheck: (req) => _adminGate.check(req) }));
+
 // ─── Event Archiver (용량 초과 시 Drive 아카이브 + DB 삭제) ──────────────────
 const eventArchiver = (() => { try { return require('./src/event-archiver'); } catch(e) { console.warn('[archiver] 로드 실패:', e.message); return null; } })();
 
