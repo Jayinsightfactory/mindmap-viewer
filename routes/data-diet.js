@@ -6,6 +6,8 @@
  *   POST /api/data/diet/tokens        정크 토큰 배치 삭제        (기본 dryRun=true)
  *   POST /api/data/diet/relations     오래된 파생 관계 정리      (기본 dryRun=true, ?rebuild=1)
  *   POST /api/data/diet/thumbnails    썸네일 Drive 이관 후 비우기 (기본 dryRun=true)
+ *   GET  /api/data/diet/thumbnails/page    썸네일 원본 페이지 내보내기 (바깥 업로더용, 읽기만)
+ *   POST /api/data/diet/thumbnails/confirm 바깥 업로더가 올린 결과로 썸네일 비우기 (파일 id 필수)
  *   POST /api/data/diet/reclaim       비잠금 VACUUM + 공간 회수 안내 (기본 dryRun=true)
  *
  * 안전:
@@ -116,6 +118,46 @@ function createDataDietRouter({ getDb, adminCheck, diet } = {}) {
         verify: toBool(q(req, 'verify'), true),
       });
       res.json({ ok: true, ...out });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // [2026-11-30] 서버 서비스 계정은 Drive 용량 0(403)이라 직접 못 올린다. 그때는 바깥 업로더(gog CLI,
+  //   운영자 본인 계정)가 페이지를 받아 올리고, 올린 증거를 confirm 으로 돌려준다.
+  //   둘 다 위 router.use(관리자 전용) 뒤에 있다 — 주소를 아는 것과 실행 권한은 무관하다.
+  router.get('/thumbnails/page', async (req, res) => {
+    const db = pool(res);
+    if (!db) return;
+    try {
+      const out = await mod.listThumbnailPage(db, {
+        keepDays: toInt(q(req, 'keepDays'), undefined, 1, 3650),
+        limit: toInt(q(req, 'limit'), undefined, 1, 200),
+        afterTs: q(req, 'afterTs') || null,
+        afterId: q(req, 'afterId') || null,
+      });
+      res.json({ ok: true, ...out });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  router.post('/thumbnails/confirm', async (req, res) => {
+    const db = pool(res);
+    if (!db) return;
+    try {
+      const body = req.body || {};
+      const out = await mod.confirmThumbnailArchive(db, {
+        ids: body.ids,
+        bytes: body.bytes,
+        driveFileId: body.driveFileId,
+        fileName: body.fileName,
+        gzBytes: body.gzBytes,
+        userId: body.userId,
+        day: body.day,
+      });
+      // 증거 없이 온 요청은 400 — 서버는 아무 행도 비우지 않았다.
+      res.status(out.skipped && out.reason ? 400 : 200).json({ ok: !(out.skipped && out.reason), ...out });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
