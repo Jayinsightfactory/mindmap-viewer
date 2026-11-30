@@ -718,14 +718,22 @@ async function listThumbnailPage(pool, options = {}) {
     where += `\n      AND (e.timestamp, e.id) > ($2::text, $3::text)`;
   }
   params.push(limit + 1); // 하나 더 읽어 '뒤가 남았는지'를 안다
+  // 정렬은 (id, timestamp) 작은 튜플로만 하고, 썸네일(건당 ~70KB)은 뽑힌 행만 PK 로 가져온다.
+  // 한 번에 정렬하면 7천 행 × 70KB 를 매기 정렬해 페이지당 30~46초가 걸렸다(2026-11-30 실측).
   const { rows } = await pool.query(
-    `SELECT e.id, e.user_id, e.timestamp,
+    `WITH pick AS (
+       SELECT e.id, e.timestamp
+         FROM events e
+        WHERE ${where}
+        ORDER BY e.timestamp ASC, e.id ASC
+        LIMIT $${params.length}
+     )
+     SELECT e.id, e.user_id, e.timestamp,
             e.data_json->>'thumbnail' AS thumbnail,
             pg_column_size(e.data_json->'thumbnail') AS thumb_bytes
        FROM events e
-      WHERE ${where}
-      ORDER BY e.timestamp ASC, e.id ASC
-      LIMIT $${params.length}`,
+       JOIN pick p ON p.id = e.id
+      ORDER BY p.timestamp ASC, p.id ASC`,
     params
   );
   const list = rows || [];
