@@ -2641,3 +2641,11 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 5. 주의/잠금: 기존 피드와 업로드·카톡 발송·ERP 쓰기 경로 유지. 연결 목표 g03·g19 / 학습 반영 없음.
 
 검색어: 카톡 업로드 revision 영업방 추가취소방 독립 업무창
+
+## 2026-12-01 화면 분석 "순서대로 전부 + 앞 화면 맥락" (사장님 지시, 시험 결과 다음 행동 적중 19→42%)
+검색어: vision-worker 순서 분석 VISION_SEQ_USERS 직전 화면들 캡처 시각 prevSummary spool list user order=asc _processSpoolItem
+1. 작업 위치: mindmap-viewer / cld/vision-seq-context / C:\Users\USER\mv-cld-vision-seq / 수정안(반영은 사장님 승인, 업무 시간 밖)
+2. 완료: bin/vision-worker.js — 직전 화면 맥락을 캡처 시각 기준 최대 3개(15분)로(최신순 처리 때 뒤 화면이 직전 화면으로 들어가던 순서 뒤집힘 수리, 전원 적용), VISION_SEQ_USERS 지정 사용자는 오래된 순·직렬·건너뛰기 없이 전부 분석. server.js /api/vision/spool/list 에 user·order=asc(없으면 예전 그대로). 시험 tests/unit/vision-seq-context.test.js
+3. 남은 일: 반영 뒤 사장님 PC 작업자 환경변수 VISION_SEQ_USERS=MN1D726A373D679F9A(김지니) 넣고 재시작 → 하루 뒤 적중률·분석 장수 비교. 분석량이 늘어 대기열이 길어질 수 있음
+4. 검증: 새 시험 4개 + dedup 시험 통과, 전체 단위 시험 469 중 2 실패(private-ready-and-backup-guard — 본편에서도 같은지 확인 중), node --check 통과
+5. 주의/잠금: server.js CRLF 유지 / 연결 목표: g01 / 학습 반영: 없음

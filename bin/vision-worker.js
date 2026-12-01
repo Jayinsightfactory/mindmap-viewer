@@ -115,19 +115,34 @@ async function _perceptualHash(base64) {
   } catch { return null; }
 }
 const _dupCache = new Map(); // key(userId|app) → 최근 N개 지각해시(ring)
-// [맥락 융합] userId → 직전 분석 요약. 다음 분석 프롬프트에 [직전 화면]으로 제공(10분 이내만).
-const _lastByUser = new Map(); // userId → {screen, activity, ts}
-const _PREV_SUMMARY_WINDOW_MS = 10 * 60 * 1000;
-function _getPrevSummary(userId) {
+// [맥락 융합] userId → 앞선 분석 요약들. 다음 분석 프롬프트에 [직전 화면들]로 제공.
+// [2026-12-01 사장님 지시 "모든 컷을 순서대로, 앞 화면에서 바뀐 것으로"] 기준을 "분석한 시각"이 아니라 "캡처 시각"으로 바꿨다.
+//   스풀은 최신순으로 처리되므로 예전에는 더 나중 화면이 "직전 화면"으로 들어가는 일이 있었다(순서 뒤집힘).
+//   이제 지금 캡처보다 앞선 캡처 중 15분 안의 것만, 오래된→최근 순으로 최대 3개 넣는다.
+const _histByUser = new Map(); // userId → [{t(캡처 ms), screen, activity, next, wf, caseKey}]
+const _PREV_SUMMARY_WINDOW_MS = 15 * 60 * 1000;
+const _HIST_KEEP = 40;
+function _getPrevSummary(userId, captureTs) {
   if (!userId) return null;
-  const prev = _lastByUser.get(userId);
-  if (!prev || (Date.now() - prev.ts) > _PREV_SUMMARY_WINDOW_MS) return null;
-  return `${prev.screen || ''} / ${prev.activity || ''}`;
+  const t = Number.isFinite(captureTs) ? captureTs : Date.now();
+  const prev = (_histByUser.get(userId) || []).filter((h) => h.t < t && t - h.t <= _PREV_SUMMARY_WINDOW_MS).slice(-3);
+  if (!prev.length) return null;
+  const hm = (ms) => new Date(ms + 9 * 3600e3).toISOString().slice(11, 16);
+  return prev.map((h) => hm(h.t) + ' ' + (h.screen || '') + ' / ' + (h.activity || '') + (h.wf ? ' [업무: ' + h.wf + (h.caseKey ? ', ' + h.caseKey : '') + ']' : '') + (h.next ? ' → 다음 예상: ' + h.next : '')).join('\n');
 }
-function _notePrevSummary(userId, screen, activity) {
+function _notePrevSummary(userId, screen, activity, captureTs, result) {
   if (!userId) return;
-  _lastByUser.set(userId, { screen, activity, ts: Date.now() });
+  const t = Number.isFinite(captureTs) ? captureTs : Date.now();
+  const list = _histByUser.get(userId) || [];
+  const wf = result && result.workflow && typeof result.workflow === 'object' ? result.workflow : {};
+  list.push({ t, screen, activity, next: result && result.nextLikely, wf: wf.name, caseKey: wf.caseKey });
+  list.sort((a, b) => a.t - b.t);
+  _histByUser.set(userId, list.slice(-_HIST_KEEP));
 }
+// [순서 분석 사용자] VISION_SEQ_USERS=번호,번호 — 이 사람들 화면은 캡처 순서대로 한 장씩(병렬 없이) 전부 분석한다.
+//   같은 창·무조작 / 같은 화면(E1) 건너뛰기를 하지 않는다(모든 컷). 비업무·잠금 같은 저정보 화면 선별은 그대로.
+const SEQ_USERS = String(process.env.VISION_SEQ_USERS || '').split(',').map((s) => s.trim()).filter(Boolean);
+const SEQ_BATCH_N = parseInt(process.env.VISION_SEQ_BATCH) || 40;
 const DEDUP_ON = process.env.VISION_DEDUP !== 'off';
 const DEDUP_MAXDIST = parseInt(process.env.VISION_DEDUP_DIST) || 5; // 해밍거리 ≤5 = 사실상 동일화면
 const DEDUP_RECENT = parseInt(process.env.VISION_DEDUP_RECENT) || 12; // [B] 직전 1개 대신 최근 N개와 비교(비연속 중복도 컷)
@@ -347,7 +362,7 @@ function _buildPrompt(ctx) {
   // 셋 다 없으면 아무것도 추가하지 않는다(빈 캡처 안전).
   let contextBlock = '';
   if (ctx.windowTitle) contextBlock += `\n[창 제목] ${ctx.windowTitle}\n`;
-  if (ctx.prevSummary) contextBlock += `\n[직전 화면] 방금 전 이 사용자가 보던 화면: ${ctx.prevSummary}\n지금 화면이 그로부터 무엇이 바뀌었는지 changeFromPrev에 적어라.\n`;
+  if (ctx.prevSummary) contextBlock += `\n[직전 화면들] 이 사용자가 바로 앞에 보던 화면(오래된→최근):\n${ctx.prevSummary}\n지금 화면이 가장 최근 화면에서 무엇이 바뀌었는지 changeFromPrev에 적어라. 같은 업무·차수가 이어지면 workflow.name·caseKey를 이어서 적고, 앞 화면의 "다음 예상"이 맞았는지 보고 다음 할 일(nextLikely)을 정하라.\n`;
   if (ctx.typedContext) contextBlock += `\n[이 무렵 타이핑한 내용] ${ctx.typedContext}\n`;
   contextBlock += _workflowBlock(ctx.userId);
   // [2026-09-29 말투] 직원이 읽는 문장은 네노바 업무 말투로(nenova-work-features/STYLE.md 요약)
@@ -926,12 +941,12 @@ async function processServerQueue() {
         const result = await visionAnalyze(item.imageBase64, {
           hostname: item.hostname, name: item.app || 'capture', windowTitle: item.windowTitle || '',
           recentClicks: item.recentClicks,  // [골:실행좌표 융합] 서버 큐가 첨부한 직전 클릭들
-          userId: item.userId, prevSummary: _getPrevSummary(item.userId || item.hostname),
+          userId: item.userId, prevSummary: _getPrevSummary(item.userId || item.hostname, new Date(item.ts || Date.now()).getTime()),
         });
         if (!result) continue;
 
         console.log(`  → ${result.app}: ${(result.activity || '').substring(0, 50)}`);
-        _notePrevSummary(item.userId || item.hostname, result.screen, result.activity);
+        _notePrevSummary(item.userId || item.hostname, result.screen, result.activity, new Date(item.ts || Date.now()).getTime(), result);
 
         // screen.analyzed 이벤트로 서버에 전송 (분석 결과 전체 포함)
         const payload = JSON.stringify({ events: [{
@@ -1032,11 +1047,11 @@ async function processLocalDir() {
         const result = await visionAnalyze(base64, {
           hostname: host, name: side.app || 'capture', windowTitle: side.windowTitle || '', trigger: c.trigger,
           forceModel: LOCAL_FORCE_MODEL,
-          userId: LOCAL_USER, prevSummary: _getPrevSummary(LOCAL_USER || host),
+          userId: LOCAL_USER, prevSummary: _getPrevSummary(LOCAL_USER || host, c.epoch),
         });
         if (!result) { console.warn(`  ✗ 분석 실패 — 다음 스캔 재시도: ${c.f}`); continue; }
         console.log(`  → ${result.app || '?'}: ${(result.activity || '').substring(0, 50)}`);
-        _notePrevSummary(LOCAL_USER || host, result.screen, result.activity);
+        _notePrevSummary(LOCAL_USER || host, result.screen, result.activity, c.epoch, result);
         const payload = JSON.stringify({ events: [{
           id: `vision-local-${c.epoch}`, type: 'screen.analyzed', source: 'vision-local-worker',
           sessionId: `local-${host}-${Math.floor(c.epoch / 1800000)}`, // 30분 버킷 = 세션 형성 도움
@@ -1102,14 +1117,29 @@ async function processSpool() {
   } catch {}
   _spoolBusy = true;
   try {
+    // [순서 분석] 지정 사용자는 캡처 오래된 순으로, 병렬 없이 한 장씩 → 직전 화면 맥락이 이어진다.
+    let seqDone = 0;
+    for (const su of SEQ_USERS) {
+      const sl = await _spoolReq('GET', `/api/vision/spool/list?n=${SEQ_BATCH_N}&user=${encodeURIComponent(su)}&order=asc`);
+      const items = ((sl && sl.batch) || []).filter((x) => x.userId === su).sort((a, b) => String(a.ts || a.file).localeCompare(String(b.ts || b.file)));
+      if (items.length) console.log(`[vision-spool][순서] ${su.slice(0, 10)} ${items.length}건 시간순`);
+      for (const it of items) { if (await _processSpoolItem(it, true)) seqDone++; }
+    }
     const list = await _spoolReq('GET', `/api/vision/spool/list?n=${SPOOL_BATCH_N}`);
-    const batch = (list && list.batch) || [];
-    if (!batch.length) { console.log(`[vision-spool] 신규 없음 (대기 ${list ? list.pending : '?'})`); return 0; }
+    const batch = ((list && list.batch) || []).filter((x) => !SEQ_USERS.includes(x.userId));
+    if (!batch.length) { console.log(`[vision-spool] 신규 없음 (대기 ${list ? list.pending : '?'})`); return seqDone; }
     // [선별] 전환/입력 트리거를 상위로(루틴 파악 가치 최대), 주기·유휴성은 하위 → 배치 상한에서 먼저 밀림
     batch.sort((a, b) => _prefilter.triggerRank(a.trigger) - _prefilter.triggerRank(b.trigger));
     console.log(`[vision-spool] 대상 ${batch.length}건 (전체 대기 ${list.pending}, 병렬 ${require('../src/cli-gate').parallelLimit()})`);
     // [해독 병렬화] 항목을 cli-gate 레인으로 동시 처리(레인=1이면 기존 직렬과 동일)
-    const done = await _runPool(batch, async (it) => {
+    const done = await _runPool(batch, (it) => _processSpoolItem(it, false));
+    console.log(`[vision-spool] 처리 ${done}건 전송·삭제 · ${_prefilter.logLine()}`);
+    return done + seqDone;
+  } catch (e) { console.error('[vision-spool] 에러:', e.message); return 0; }
+  finally { _spoolBusy = false; }
+}
+// [2026-12-01] 스풀 한 건 처리(예전 _runPool 콜백 본문). seq=true 면 같은 창·무조작/같은 화면 건너뛰기 없이 분석.
+async function _processSpoolItem(it, seq) {
       const full = await _spoolReq('GET', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`);
       if (!full || !full.imageBase64) { // 못 읽으면 삭제해 무한루프 방지
         await _spoolReq('DELETE', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`); return false;
@@ -1125,7 +1155,7 @@ async function processSpool() {
       // [조작 기반 선별] 같은 창이 반복돼도 그 사이 조작(클릭·타이핑·스크롤)이 있었으면 유지, 무조작이면 누락.
       // 제목이 바뀌면 키가 새로 생겨 1장은 해독. recentClicks/lastClick 로 조작 증거 보강.
       const _opKey = `${full.userId || it.userId || full.hostname}|${full.app || ''}|${_prefilter.normTitle(full.windowTitle)}`;
-      const _op = _prefilter.selectByOperation(_opKey, full.trigger, full, new Date(full.ts || Date.now()).getTime());
+      const _op = seq ? { skip: false } : _prefilter.selectByOperation(_opKey, full.trigger, full, new Date(full.ts || Date.now()).getTime());
       if (_op.skip) {
         console.log(`  ⇢ 같은창·무조작 스킵: ${full.app}/${(full.windowTitle || '').slice(0, 30)}`);
         _emitSkipEvent(_op.reason, { ...full, userId: full.userId || it.userId });
@@ -1134,7 +1164,7 @@ async function processSpool() {
       }
       console.log(`[vision-spool] ${full.hostname}/${full.app}: ${(full.windowTitle || '').slice(0, 40)}`);
       // [E1] 직전과 시각적으로 같은 화면이면 분석 스킵 + 스풀에서 삭제(드레인)
-      if (await _isDupFrame(full.imageBase64, _dedupKey(it.userId, full.app, full.windowTitle), new Date(full.ts || Date.now()).getTime())) {
+      if (!seq && await _isDupFrame(full.imageBase64, _dedupKey(it.userId, full.app, full.windowTitle), new Date(full.ts || Date.now()).getTime())) {
         console.log(`  ⇢ 중복화면 스킵(E1): ${it.file}`);
         _emitSkipEvent('pixel_dup', { ...full, userId: full.userId || it.userId });
         await _spoolReq('DELETE', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`);
@@ -1143,11 +1173,11 @@ async function processSpool() {
       const result = await visionAnalyze(full.imageBase64, {
         hostname: full.hostname, name: full.app || 'capture', windowTitle: full.windowTitle || '', trigger: full.trigger,
         recentClicks: full.recentClicks,  // [골:실행좌표 융합/A3] 서버가 붙인 캡처 직전 클릭 → clickXY 특정
-        userId: full.userId || it.userId, prevSummary: _getPrevSummary(full.userId || it.userId || full.hostname),
+        userId: full.userId || it.userId, prevSummary: _getPrevSummary(full.userId || it.userId || full.hostname, new Date(full.ts || Date.now()).getTime()),
       });
       if (!result) { console.warn(`  ✗ 분석 실패 — 다음 폴 재시도: ${it.file}`); return false; } // 삭제 안 함(재시도)
       console.log(`  → ${result.app || '?'}: ${(result.activity || '').substring(0, 50)}`);
-      _notePrevSummary(full.userId || it.userId || full.hostname, result.screen, result.activity);
+      _notePrevSummary(full.userId || it.userId || full.hostname, result.screen, result.activity, new Date(full.ts || Date.now()).getTime(), result);
       const payload = JSON.stringify({ events: [{
         id: `vision-spool-${it.userId}-${it.file.replace(/\.json$/, '')}`, type: 'screen.analyzed', source: 'vision-spool-worker',
         sessionId: `spool-${full.hostname || it.userId}-${Math.floor(new Date(full.ts || Date.now()).getTime() / 1800000)}`,
@@ -1166,11 +1196,6 @@ async function processSpool() {
       if (ok) await _spoolReq('DELETE', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`); // 전송 성공분만 스풀에서 삭제
       await new Promise(r => setTimeout(r, 2000)); // CLI 쿨다운(레인별)
       return ok;
-    });
-    console.log(`[vision-spool] 처리 ${done}건 전송·삭제 · ${_prefilter.logLine()}`);
-    return done;
-  } catch (e) { console.error('[vision-spool] 에러:', e.message); return 0; }
-  finally { _spoolBusy = false; }
 }
 
 // ── 메인 ─────────────────────────────────────────────────────────────────────
@@ -1277,4 +1302,4 @@ async function main() {
 
 // [2026-09-29] require 시(bin/vision-backfill.js) 메인루프 미실행 — 직접 실행할 때만 동작(기존 동작 불변)
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });
-module.exports = { visionAnalyze, visionCli, _buildPrompt, _parseResult, _isValidResult, _refreshWfCatalog, _workflowBlock, pickModel, _isDupHash, _dupCache, _dedupKey, _parseLocalCaptureName, ORBIT_SERVER, ORBIT_TOKEN, USE_CLI, CLAUDE_CLI };
+module.exports = { visionAnalyze, visionCli, _buildPrompt, _parseResult, _isValidResult, _refreshWfCatalog, _workflowBlock, pickModel, _isDupHash, _dupCache, _dedupKey, _getPrevSummary, _notePrevSummary, _histByUser, _parseLocalCaptureName, ORBIT_SERVER, ORBIT_TOKEN, USE_CLI, CLAUDE_CLI };
