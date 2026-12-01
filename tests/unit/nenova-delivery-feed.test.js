@@ -72,6 +72,16 @@ describe('Nenova delivery feed', () => {
     server = null;
   });
 
+  test('returns a revision scoped to the resolved delivery room', async () => {
+    db.query.mockResolvedValueOnce({rows:[{message_count:'0',last_imported_at:null}]});
+    await startRouter();
+    const url = `/api/kakao/nenova-delivery-feed?from=${encodeURIComponent(FROM)}&to=${encodeURIComponent(TO)}&revision=1`;
+    const response=await request(server,url);
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ok:true,revision:expect.stringMatching(/^[a-f0-9]{64}$/)});
+    expect(db.query.mock.calls[0][1]).toEqual(['delivery-room-id','현장 추가취소방','nenovakakao',FROM,TO]);
+  });
+
   test('returns 503 before database access when dedicated configuration is missing', async () => {
     await startRouter({ salesReadTokenSha256: '', salesRoomId: '' });
     const response = await request(server, `/api/kakao/nenova-delivery-feed?from=${encodeURIComponent(FROM)}&to=${encodeURIComponent(TO)}`);

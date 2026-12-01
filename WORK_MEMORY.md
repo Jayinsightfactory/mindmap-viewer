@@ -2631,3 +2631,13 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 2호 `네노바 AI 학습 데이터 2호` = `1x7kGxLMOgHcf4_120vDXRa77-2Pi3VKXs2NlBe-4dAE` (35개 탭, 같은 헤더).
 - 변경: `src/kakao-sheet-target.js` 신규 → `resolveKakaoSheetIds()` 가 `[2호, 1호]` 를 돌려주고 `KAKAO_SHEET_ID`/`GOOGLE_SHEET_URL`/`KAKAO_ARCHIVE_SHEET_ID` 로 덮어쓸 수 있다. `_fetchKakaoSheetData` 와 `_fetchFullKakaoTabs` 는 2호에서 먼저 읽고 행이 없으면 1호에서 읽는다. 시트 진단 라우트의 SHEET_ID 도 같은 값 사용.
 - 검증: `tests/kakao-sheet-target.test.js`(jest), 운영 PC 쪽은 `.env` 의 `GSHEET_TARGET_SPREADSHEET_ID` 한 줄만 바꾸면 된다.
+
+## 2026-12-01 카톡 업로드 변경 신호
+
+1. 작업 위치: mindmap-viewer / codex/kakao-import-watermark / C:/Users/USER/nw-cdx-kakao-import-watermark.
+2. 완료된 것: 영업방·추가취소방 읽기 피드에서 revision=1로 원문 없이 업로드 변경 확인 가능.
+3. 남은 할 일: ERP 독립 업무창의 변경 신호 연동 및 증분 입력 검증.
+4. 검증 상태: 두 피드 테스트 23건 통과. 운영 반영 미검증.
+5. 주의/잠금: 기존 피드와 업로드·카톡 발송·ERP 쓰기 경로 유지. 연결 목표 g03·g19 / 학습 반영 없음.
+
+검색어: 카톡 업로드 revision 영업방 추가취소방 독립 업무창
