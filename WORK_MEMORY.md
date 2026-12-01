@@ -2631,3 +2631,11 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 2호 `네노바 AI 학습 데이터 2호` = `1x7kGxLMOgHcf4_120vDXRa77-2Pi3VKXs2NlBe-4dAE` (35개 탭, 같은 헤더).
 - 변경: `src/kakao-sheet-target.js` 신규 → `resolveKakaoSheetIds()` 가 `[2호, 1호]` 를 돌려주고 `KAKAO_SHEET_ID`/`GOOGLE_SHEET_URL`/`KAKAO_ARCHIVE_SHEET_ID` 로 덮어쓸 수 있다. `_fetchKakaoSheetData` 와 `_fetchFullKakaoTabs` 는 2호에서 먼저 읽고 행이 없으면 1호에서 읽는다. 시트 진단 라우트의 SHEET_ID 도 같은 값 사용.
 - 검증: `tests/kakao-sheet-target.test.js`(jest), 운영 PC 쪽은 `.env` 의 `GSHEET_TARGET_SPREADSHEET_ID` 한 줄만 바꾸면 된다.
+
+## 2026-12-01 회사 업무용 WhatsApp 공식 연결(Cloud API·coexistence) 받는 통로
+검색어: whatsapp-cloud webhook Cloud API coexistence smb_message_echoes history messenger_messages official-api WHATSAPP_APP_SECRET WHATSAPP_VERIFY_TOKEN
+1. 작업 위치: mindmap-viewer / cld/whatsapp-cloud-webhook / C:\Users\USER\mv-cld-wa-cloud / 수정안(반영은 사장님 승인 뒤, 업무 시간 밖)
+2. 완료: routes/whatsapp-cloud.js 신규(GET 주소 확인, POST 서명 확인 후 messenger_messages 저장 — 받은 글 in, 앱에서 보낸 글 out, 연결 때 옛 대화 history), server.js 에 raw 본문 1줄·라우트 1줄, tests/unit/whatsapp-cloud.test.js
+3. 남은 일: 사장님이 Meta 쪽 연결(비즈니스 인증·앱·번호 연결) → 서버 환경변수 WHATSAPP_APP_SECRET·WHATSAPP_VERIFY_TOKEN 넣기 → 알림 주소 등록. 첨부 파일 내려받기(7일 안)는 다음 단계. 위챗은 기업용 위챗(WeCom) 개설·대화 보관 구매 뒤 별도
+4. 검증: jest whatsapp-cloud 5개 + messenger-intake 11개 통과, node --check server.js. 실제 Meta 알림은 미검증
+5. 주의/잠금: 비밀값 없으면 503(받지 않음). 단체방 글은 공식 연결로 오지 않음 / 연결 목표: g01 / 학습 반영: 없음
