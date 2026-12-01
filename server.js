@@ -520,6 +520,8 @@ app.use('/api/', (req, res, next) => {
 
 // Stripe Webhook은 서명 검증을 위해 원본 바디(Buffer)가 필요 — JSON 파싱 전에 처리
 app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
+// [2026-12-01] 회사 업무용 WhatsApp 공식 연결 알림 — 서명 확인용 원본 바이트를 남기려고 전역 json 보다 먼저 raw 로 받는다
+app.use('/api/whatsapp/webhook', express.raw({ type: 'application/json', limit: '2mb' }));
 // [2026-11-13] 화면 스풀 업로드만 8MB 허용. 데몬은 PNG 5MB 이하를 올리는데(base64 ≈ 6.7MB) 전역 2MB 한도에 걸려
 // 1.5MB 넘는 화면이 PayloadTooLargeError 로 거절되고 3분마다 재전송만 반복됐다(실측 83초에 26건).
 // 스풀은 디스크에 바로 쓰므로(메모리 큐 아님) 이 경로만 올린다. /api/hook 2MB 사전 차단은 그대로.
@@ -9222,6 +9224,8 @@ app.use('/api/kakao', require('./routes/kakao-decrypt')({ getDb: dbModule.getDb 
 // 해외 메신저(위챗·왓츠앱) 대화방 글 수신 — 카톡 표와 따로 둔다(2026-11-23). 조회 2종은 관리자만, 수신은 수신 토큰.
 app.get(['/api/messenger/messages', '/api/messenger/rooms'], async (req, res, next) => { const code = await _visionThumbAdminOk(req); if (code) return res.status(code).json({ error: code === 401 ? 'unauthorized' : 'admin only' }); next(); });
 app.use('/api/messenger', require('./routes/messenger-intake')({ getDb: dbModule.getDb, adminOk: _visionThumbAdminOk }));
+// [2026-12-01] 회사 업무용 WhatsApp 공식 연결(Cloud API·coexistence) 알림 받기 — 서명·확인 토큰 필수, 비밀값 없으면 503
+app.use('/api/whatsapp', require('./routes/whatsapp-cloud')({ getDb: dbModule.getDb }));
 
 // ─── PAD 커넥터 (nenova ERP 자동화) ─────────────────────────────────────────
 app.use('/api/pad', require('./routes/pad-connector')({ getDb: dbModule.getDb }));
