@@ -2723,3 +2723,10 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: PR 생성 → CI 통과 확인 → squash 병합 → Railway 재배포 헬스·엔드포인트 응답 확인 → 워크트리 정리 및 중앙지휘실 동기화
 4. 검증 상태: `node --check routes/kakao-decrypt.js` PASS, `tests/unit/nenova-import-schedule-feed.test.js` 13/13 PASS, 카톡 관련 5개 스위트 59/59 PASS, 전체 `npm test` 51/51 suites (543/543 tests) PASS, `pstack-verify.cjs` 검증 예정
 5. 주의/잠금: 직원 PC 데몬 파일(`daemon/**`) 및 DB DDL 마이그레이션 0건 수정. 동명 채팅방 중복 시 503 차단 계약·반환 스키마·커서 정렬 100% 동일 유지. 연결 목표: g01, g18, g19 / 학습 반영: 반영완료
+## 2026-12-01 회사 업무용 WhatsApp 공식 연결(Cloud API·coexistence) 받는 통로
+검색어: whatsapp-cloud webhook Cloud API coexistence smb_message_echoes history messenger_messages official-api WHATSAPP_APP_SECRET WHATSAPP_VERIFY_TOKEN
+1. 작업 위치: mindmap-viewer / cld/whatsapp-cloud-webhook / C:\Users\USER\mv-cld-wa-cloud / 수정안(반영은 사장님 승인 뒤, 업무 시간 밖)
+2. 완료: routes/whatsapp-cloud.js 신규(GET 주소 확인, POST 서명 확인 후 messenger_messages 저장 — 받은 글 in, 앱에서 보낸 글 out, 연결 때 옛 대화 history), server.js 에 raw 본문 1줄·라우트 1줄, tests/unit/whatsapp-cloud.test.js
+3. 남은 일: 사장님이 Meta 쪽 연결(비즈니스 인증·앱·번호 연결) → 서버 환경변수 WHATSAPP_APP_SECRET·WHATSAPP_VERIFY_TOKEN 넣기 → 알림 주소 등록. 첨부 파일 내려받기(7일 안)는 다음 단계. 위챗은 기업용 위챗(WeCom) 개설·대화 보관 구매 뒤 별도
+4. 검증: jest whatsapp-cloud 5개 + messenger-intake 11개 통과, node --check server.js. 실제 Meta 알림은 미검증
+5. 주의/잠금: 비밀값 없으면 503(받지 않음). 단체방 글은 공식 연결로 오지 않음 / 연결 목표: g01 / 학습 반영: 없음
