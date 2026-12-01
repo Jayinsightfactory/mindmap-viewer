@@ -22,6 +22,21 @@
  */
 const express = require('express');
 const crypto = require('crypto');
+
+async function readNenovaFeedRevision(db, roomId, room, from, to) {
+  const result = await db.query(
+    `SELECT COUNT(*)::text AS message_count, MAX(imported_at)::text AS last_imported_at
+     FROM kakao_messages
+     WHERE chat_id = $1 AND chatroom = $2 AND source = $3
+       AND created_at >= $4 AND created_at < $5`,
+    [roomId, room, 'nenovakakao', from, to]
+  );
+  const row = result?.rows?.[0];
+  if (!row || !/^\d+$/.test(row.message_count)) throw Error('Invalid feed revision');
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([roomId, from, to, row.message_count, row.last_imported_at]))
+    .digest('hex');
+}
 const KAKAO_IMPORT_TOKEN_SHA256 = process.env.KAKAO_IMPORT_TOKEN_SHA256 || '996dbe719828cdc0d926df282b256d5d8e7d7734a489384907493532a1e93b17';
 
 function createKakaoDecryptRouter({
@@ -423,6 +438,13 @@ function createKakaoDecryptRouter({
     if (!db?.query) return res.status(503).json({ error: 'Service unavailable' });
 
     try {
+      if (req.query.revision !== undefined) {
+        if (req.query.revision !== '1' || afterKey !== undefined || afterId !== undefined || limit !== undefined) {
+          return res.status(400).json({ error: 'Invalid revision parameters' });
+        }
+        const revision = await readNenovaFeedRevision(db, configuredRoomId, '영업방', from, to);
+        return res.json({ ok: true, revision });
+      }
       const result = await db.query(
         `SELECT id, external_message_id, chat_id, chatroom, sender, message, message_type, source,
                 created_at, imported_at, timestamp_approximate
@@ -550,6 +572,13 @@ function createKakaoDecryptRouter({
         return res.status(503).json({ error: 'Nenova delivery room is unavailable or ambiguous' });
       }
       const configuredRoomId = rooms.rows[0].chat_id;
+      if (req.query.revision !== undefined) {
+        if (req.query.revision !== '1' || afterKey !== undefined || afterId !== undefined || limit !== undefined) {
+          return res.status(400).json({ error: 'Invalid revision parameters' });
+        }
+        const revision = await readNenovaFeedRevision(db, configuredRoomId, '현장 추가취소방', from, to);
+        return res.json({ ok: true, revision });
+      }
       const result = await db.query(
         `SELECT id, external_message_id, chat_id, chatroom, sender, message, message_type, source,
                 created_at, imported_at, timestamp_approximate

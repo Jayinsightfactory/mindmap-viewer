@@ -70,6 +70,21 @@ describe('Nenova sales feed', () => {
     server = null;
   });
 
+  test('returns only a scoped revision and changes when an upload adds a row', async () => {
+    db.query.mockResolvedValueOnce({rows:[{message_count:'4',last_imported_at:'2026-08-10 04:00:00+00'}]});
+    db.query.mockResolvedValueOnce({rows:[{message_count:'5',last_imported_at:'2026-08-10 04:00:00+00'}]});
+    await startRouter();
+    const url = `/api/kakao/nenova-sales-feed?from=${encodeURIComponent(FROM)}&to=${encodeURIComponent(TO)}&revision=1`;
+    const first=await request(server,url);
+    const second=await request(server,url);
+    expect(first.status).toBe(200);
+    expect(Object.keys(first.body).sort()).toEqual(['ok','revision']);
+    expect(first.body.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(second.body.revision).not.toBe(first.body.revision);
+    expect(db.query.mock.calls[0][1]).toEqual(['sales-room-id','영업방','nenovakakao',FROM,TO]);
+    expect((await request(server,url+'&afterKey=some-key')).status).toBe(400);
+  });
+
   test('returns 503 before database access when dedicated configuration is missing', async () => {
     await startRouter({ salesReadTokenSha256: '', salesRoomId: '' });
     const response = await request(server, `/api/kakao/nenova-sales-feed?from=${encodeURIComponent(FROM)}&to=${encodeURIComponent(TO)}`);
