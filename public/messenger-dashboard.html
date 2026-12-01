@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>해외 메신저 조회 · 네노바</title>
+<style>
+  :root{
+    --bg:#f4f5f7; --panel:#ffffff; --panel2:#fafbfc; --line:#d8dde3; --line2:#e8ebef;
+    --ink:#0f172a; --slate:#334155; --slate2:#475569; --dim:#64748b;
+    --accent:#1d4ed8; --accent-bg:#eaf0fe;
+    --ok:#047857; --ok-bg:#e7f3ee; --warn:#b45309; --warn-bg:#fdf1e3; --bad:#b91c1c; --bad-bg:#fbeaea;
+    --in-bg:#eef2f7; --out-bg:#eaf0fe;
+    --font:'Pretendard Variable','Pretendard',-apple-system,BlinkMacSystemFont,'Malgun Gothic','맑은 고딕','Segoe UI',sans-serif;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;}
+  body{background:var(--bg);color:var(--ink);font-family:var(--font);font-size:14px;line-height:1.45;}
+  .num{font-variant-numeric:tabular-nums;}
+  header{background:var(--panel);border-bottom:1px solid var(--line);padding:12px 20px;}
+  .purpose{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;}
+  .purpose .tag{font-size:12.5px;font-weight:700;color:#fff;background:var(--ink);border-radius:5px;padding:2px 8px;letter-spacing:.3px;}
+  .purpose h1{font-size:16px;margin:0;font-weight:700;color:var(--ink);}
+  .purpose .desc{font-size:13px;color:var(--slate2);}
+  .srcbar{margin-top:7px;font-size:12.5px;color:var(--dim);display:flex;gap:14px;flex-wrap:wrap;align-items:center;}
+  .srcbar b{color:var(--slate);font-weight:700;}
+  .srcbar .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block;margin-right:5px;vertical-align:middle;}
+  .srcbar .dot.sample{background:var(--warn);}
+
+  .wrap{display:grid;grid-template-columns:232px 1fr 360px;gap:0;height:calc(100vh - 118px);}
+  @media(max-width:1100px){.wrap{grid-template-columns:1fr;height:auto;}.drawer{display:none;}}
+
+  /* 좌측 필터 */
+  .filters{background:var(--panel);border-right:1px solid var(--line);padding:14px 14px 20px;overflow:auto;}
+  .filters h2{font-size:12px;color:var(--dim);margin:0 0 10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;}
+  .fld{margin-bottom:12px;}
+  .fld label{display:block;font-size:12.5px;color:var(--slate2);margin-bottom:4px;font-weight:600;}
+  .fld input,.fld select{width:100%;font-family:var(--font);font-size:13.5px;color:var(--ink);background:var(--panel2);
+    border:1px solid var(--line);border-radius:6px;padding:7px 9px;}
+  .fld input:focus,.fld select:focus{outline:none;border-color:var(--accent);background:#fff;}
+  .daterow{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
+  .btns{display:flex;gap:7px;margin-top:4px;}
+  .btn{flex:1;font-family:var(--font);font-size:13px;font-weight:600;border-radius:6px;padding:8px;cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--slate);}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
+  .btn:hover{border-color:var(--accent);}
+  .chcount{margin-top:16px;border-top:1px solid var(--line2);padding-top:12px;}
+  .chrow{display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:4px 0;color:var(--slate);}
+  .chrow .c{font-weight:700;color:var(--ink);}
+
+  /* 중앙 목록 */
+  .main{overflow:auto;background:var(--bg);}
+  .tabs{display:flex;gap:2px;padding:10px 16px 0;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;}
+  .tab{font-family:var(--font);font-size:13.5px;font-weight:600;color:var(--dim);background:none;border:none;border-bottom:2px solid transparent;padding:8px 12px 10px;cursor:pointer;}
+  .tab.active{color:var(--ink);border-bottom-color:var(--accent);}
+  .tabmeta{margin-left:auto;align-self:center;font-size:12.5px;color:var(--dim);padding-bottom:6px;}
+  table{width:100%;border-collapse:collapse;font-size:13px;background:var(--panel);}
+  thead th{position:sticky;top:41px;background:var(--panel2);text-align:left;font-size:12px;color:var(--dim);font-weight:700;
+    padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:4;}
+  tbody td{padding:7px 10px;border-bottom:1px solid var(--line2);vertical-align:top;}
+  tbody tr{cursor:pointer;}
+  tbody tr:hover td{background:var(--accent-bg);}
+  tbody tr.sel td{background:var(--accent-bg);box-shadow:inset 3px 0 0 var(--accent);}
+  td.msg{max-width:0;width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--slate);}
+  .pill{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 7px;border-radius:5px;white-space:nowrap;}
+  .pill.wa{background:var(--ok-bg);color:var(--ok);} .pill.we{background:var(--warn-bg);color:var(--warn);} .pill.ka{background:var(--accent-bg);color:var(--accent);}
+  .pill.in{background:var(--in-bg);color:var(--slate2);} .pill.out{background:var(--out-bg);color:var(--accent);}
+  .pill.gray{background:#eef1f4;color:var(--dim);}
+  .time{color:var(--slate2);white-space:nowrap;font-size:12.5px;}
+  .room{font-weight:600;color:var(--ink);}
+  .empty{padding:48px;text-align:center;color:var(--dim);font-size:13.5px;}
+  .pager{display:flex;gap:8px;align-items:center;justify-content:center;padding:14px;color:var(--slate);font-size:13px;}
+  .pager button{font-family:var(--font);border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:6px 12px;cursor:pointer;color:var(--slate);}
+  .pager button:disabled{opacity:.4;cursor:default;}
+
+  /* 방별 */
+  td.cc{color:var(--slate2);}
+
+  /* 우측 상세 */
+  .drawer{background:var(--panel);border-left:1px solid var(--line);padding:16px;overflow:auto;}
+  .drawer .ph{color:var(--dim);font-size:13px;text-align:center;margin-top:60px;}
+  .drawer h3{font-size:14px;margin:0 0 2px;}
+  .drawer .sub{font-size:12.5px;color:var(--dim);margin-bottom:14px;}
+  .kv{display:grid;grid-template-columns:76px 1fr;gap:5px 10px;font-size:13px;margin-bottom:14px;}
+  .kv dt{color:var(--dim);} .kv dd{margin:0;color:var(--ink);word-break:break-word;}
+  .body{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:13.5px;color:var(--ink);white-space:pre-wrap;word-break:break-word;max-height:40vh;overflow:auto;}
+  .note{margin-top:12px;font-size:12px;color:var(--dim);line-height:1.5;}
+</style>
+</head>
+<body>
+<header>
+  <div class="purpose">
+    <span class="tag">핵심 목적</span>
+    <h1>해외 농장과 주고받은 위챗·왓츠앱·카톡 글을 한곳에서 찾아본다</h1>
+    <span class="desc">— 발주·인보이스·불량 글이 메신저에만 흩어져 "그때 무슨 일" 추정으로 남던 것을, 방·보낸사람·기간·나라·키워드로 바로 조회</span>
+  </div>
+  <div class="srcbar" id="srcbar">
+    <span><span class="dot" id="srcdot"></span><b id="srclabel">불러오는 중…</b></span>
+    <span>중복 제거 키 <b>(앱, 글번호)</b> 기준 · 수신은 저장일 뿐 전산 등록·발송이 아님</span>
+    <span>나라는 <b>방 이름 기준 추정</b>(정본 분류는 업무분석 단계)</span>
+  </div>
+</header>
+
+<div class="wrap">
+  <!-- 필터 -->
+  <aside class="filters">
+    <h2>조회 조건</h2>
+    <div class="fld"><label>앱(채널)</label>
+      <select id="f-channel">
+        <option value="">전체</option>
+        <option value="whatsapp">왓츠앱</option>
+        <option value="wechat">위챗</option>
+        <option value="kakao">카톡</option>
+      </select></div>
+    <div class="fld"><label>나라(추정)</label><select id="f-country"><option value="">전체</option></select></div>
+    <div class="fld"><label>방 이름</label><input id="f-room" placeholder="예: 에콰도르, Rosas"></div>
+    <div class="fld"><label>보낸 사람</label><input id="f-sender" placeholder="이름 또는 번호끝4"></div>
+    <div class="fld"><label>키워드(글 내용)</label><input id="f-q" placeholder="예: invoice, 불량, AWB"></div>
+    <div class="fld"><label>기간</label>
+      <div class="daterow"><input id="f-start" type="date"><input id="f-end" type="date"></div></div>
+    <div class="btns">
+      <button class="btn primary" id="apply">조회</button>
+      <button class="btn" id="reset">초기화</button>
+    </div>
+    <div class="chcount" id="chcount"></div>
+  </aside>
+
+  <!-- 목록 -->
+  <section class="main">
+    <div class="tabs">
+      <button class="tab active" data-tab="msg">글 목록</button>
+      <button class="tab" data-tab="room">방별 집계</button>
+      <span class="tabmeta num" id="tabmeta"></span>
+    </div>
+    <div id="view-msg">
+      <table>
+        <thead><tr>
+          <th style="width:120px">시각</th><th style="width:58px">앱</th><th style="width:150px">방</th>
+          <th style="width:110px">보낸 사람</th><th style="width:54px">방향</th><th>글 내용</th><th style="width:60px">종류</th>
+        </tr></thead>
+        <tbody id="msg-body"></tbody>
+      </table>
+      <div class="pager" id="pager"></div>
+    </div>
+    <div id="view-room" style="display:none">
+      <table>
+        <thead><tr>
+          <th style="width:58px">앱</th><th>방</th><th style="width:96px">나라(추정)</th>
+          <th style="width:70px" class="num">건수</th><th style="width:78px" class="num">보낸사람</th>
+          <th style="width:112px">처음</th><th style="width:112px">마지막</th>
+        </tr></thead>
+        <tbody id="room-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 상세 -->
+  <aside class="drawer" id="drawer">
+    <div class="ph">왼쪽에서 글 한 줄을 고르면<br>여기에 전체 내용이 보입니다.</div>
+  </aside>
+</div>
+
+<script>
+const CH = { whatsapp:{ko:'왓츠앱',cls:'wa'}, wechat:{ko:'위챗',cls:'we'}, kakao:{ko:'카톡',cls:'ka'} };
+const TYPE = { text:'글', image:'사진', file:'파일', audio:'음성', video:'영상', system:'시스템', other:'기타' };
+// 나라 추정: 방 이름/글에 든 낱말 → 나라. 정본 아님(업무분석 단계에서 ERP 농장 마스터로 확정).
+const COUNTRY_RULES = [
+  ['에콰도르','에콰도르',/ecuador|에콰도르|quito|guayaquil/i],
+  ['콜롬비아','콜롬비아',/colombia|콜롬비아|bogota|medellin/i],
+  ['네덜란드','네덜란드',/holland|netherland|네덜란드|dutch|royal\s*flora|aalsmeer/i],
+  ['중국','중국',/china|중국|昆明|云南|kunming|yunnan/i],
+  ['베트남','베트남',/vietnam|베트남|dalat|달랏/i],
+  ['케냐','케냐',/kenya|케냐|nairobi/i],
+  ['에티오피아','에티오피아',/ethiopia|에티오피아|addis/i],
+  ['일본','일본',/japan|일본|tokyo|osaka/i],
+  ['말레이시아','말레이시아',/malaysia|말레이시아|cameron/i],
+];
+function guessCountry(room, msg){ const t=(room||'')+' '+(msg||''); for(const r of COUNTRY_RULES){ if(r[2].test(t)) return r[1]; } return ''; }
+
+// ---- 표본(합성) 데이터: 서버 조회가 안 될 때 화면만 보여주기 위함. 실제 거래처/연락처 아님. ----
+const SAMPLE = (()=>{ const now=Date.now(), h=3600e3; const mk=(o)=>o; return [
+  mk({id:1,channel:'whatsapp',chatroom:'Ecuador Rosas Farm',sender:'Maria',direction:'in',message:'Invoice CI-2026-NN009 attached. Shipment CX418 on 12/03, 420 boxes rosas.',message_type:'file',attachment_name:'CI-2026-NN009.pdf',source:'export-file',created_at:new Date(now-2*h).toISOString()}),
+  mk({id:2,channel:'whatsapp',chatroom:'Ecuador Rosas Farm',sender:'번호끝4821',direction:'out',message:'44-1 차수 발주 확정합니다. Red Naomi 300, Freedom 120.',message_type:'text',source:'ui-read',created_at:new Date(now-3*h).toISOString()}),
+  mk({id:3,channel:'wechat',chatroom:'昆明 카네이션 农场',sender:'Li',direction:'in',message:'본에 카네이션 시세 올랐어요. 이번주 2박스 쇼티지 예상.',message_type:'text',source:'ui-read',created_at:new Date(now-5*h).toISOString()}),
+  mk({id:4,channel:'wechat',chatroom:'昆明 카네이션 农场',sender:'Li',direction:'in',message:'[첨부] packing_list_1130.xlsx',message_type:'file',attachment_name:'packing_list_1130.xlsx',source:'ui-read',created_at:new Date(now-6*h).toISOString()}),
+  mk({id:5,channel:'kakao',chatroom:'네노바 수입(불량 공유방)',sender:'수입부-정',direction:'in',message:'에콰도르 장미 44-1 도착분 중 2박스 꽃목 꺾임. 사진 공유드립니다.',message_type:'image',attachment_name:'claim_441_box2.jpg',source:'kakao-bridge',created_at:new Date(now-7*h).toISOString()}),
+  mk({id:6,channel:'whatsapp',chatroom:'Holland Royal Flora',sender:'Jan',direction:'in',message:'AWB 160-96630575 issued. Tulips + Lisianthus, flight on Wed.',message_type:'text',source:'export-file',created_at:new Date(now-26*h).toISOString()}),
+  mk({id:7,channel:'kakao',chatroom:'수입방',sender:'수입부-김',direction:'out',message:'콜롬비아 송금 오늘 처리했습니다. PAYMENT 확인 요청드려요.',message_type:'text',source:'kakao-bridge',created_at:new Date(now-28*h).toISOString()}),
+  mk({id:8,channel:'wechat',chatroom:'Vietnam Dalat Flowers',sender:'번호끝0097',direction:'in',message:'달랏 수국 다음주 선적 일정 변경되었습니다. 금 → 월.',message_type:'text',source:'ui-read',created_at:new Date(now-30*h).toISOString()}),
+  mk({id:9,channel:'whatsapp',chatroom:'Colombia Claveles',sender:'Carlos',direction:'in',message:'Payment received, thank you. Next order 45-1?',message_type:'text',source:'export-file',created_at:new Date(now-52*h).toISOString()}),
+  mk({id:10,channel:'kakao',chatroom:'수입방',sender:'수입부-정',direction:'in',message:'케냐 로즈 쇼티지 50단 → 대체 품종 가능한지 확인 부탁',message_type:'text',source:'kakao-bridge',created_at:new Date(now-76*h).toISOString()}),
+];})();
+function sampleRooms(rows){const m={};for(const r of rows){const k=r.channel+'|'+r.chatroom;const o=m[k]||(m[k]={channel:r.channel,chatroom:r.chatroom,message_count:0,senders:new Set(),first:r.created_at,last:r.created_at});o.message_count++;o.senders.add(r.sender);if(r.created_at<o.first)o.first=r.created_at;if(r.created_at>o.last)o.last=r.created_at;}return Object.values(m).map(o=>({channel:o.channel,chatroom:o.chatroom,message_count:o.message_count,sender_count:o.senders.size,first_message:o.first,last_message:o.last})).sort((a,b)=>b.last_message.localeCompare(a.last_message));}
+
+let LIVE=false, PAGE=0, PAGESIZE=100, CURTAB='msg';
+const $=(id)=>document.getElementById(id);
+const fmt=(iso)=>{const d=new Date(iso);if(isNaN(d))return iso||'';const p=(n)=>String(n).padStart(2,'0');return `${d.getFullYear()-2000}/${p(d.getMonth()+1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;};
+const esc=(s)=>String(s==null?'':s).replace(/[&<>"]/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function filters(){return {channel:$('f-channel').value,chatroom:$('f-room').value.trim(),sender:$('f-sender').value.trim(),q:$('f-q').value.trim(),country:$('f-country').value,start:$('f-start').value,end:$('f-end').value};}
+
+async function fetchLive(f){
+  const p=new URLSearchParams();
+  if(f.channel&&f.channel!=='kakao')p.set('channel',f.channel);
+  if(f.chatroom)p.set('chatroom',f.chatroom); if(f.sender)p.set('sender',f.sender); if(f.q)p.set('q',f.q);
+  if(f.start)p.set('startDate',f.start); if(f.end)p.set('endDate',new Date(f.end+'T23:59:59').toISOString());
+  p.set('limit',PAGESIZE); p.set('offset',PAGE*PAGESIZE);
+  const r=await fetch('/api/messenger/messages?'+p.toString(),{headers:{'Cache-Control':'no-store'}});
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.json();
+}
+
+function applyClientFilter(rows,f){
+  return rows.filter(m=>{
+    if(f.channel&&m.channel!==f.channel)return false;
+    if(f.chatroom&&!(m.chatroom||'').toLowerCase().includes(f.chatroom.toLowerCase()))return false;
+    if(f.sender&&!(m.sender||'').toLowerCase().includes(f.sender.toLowerCase()))return false;
+    if(f.q&&!(m.message||'').toLowerCase().includes(f.q.toLowerCase()))return false;
+    if(f.country&&guessCountry(m.chatroom,m.message)!==f.country)return false;
+    if(f.start&&new Date(m.created_at)<new Date(f.start))return false;
+    if(f.end&&new Date(m.created_at)>new Date(f.end+'T23:59:59'))return false;
+    return true;
+  });
+}
+
+let ALLROWS=[]; // 현재 화면의 글(라이브면 페이지분, 표본이면 전체)
+async function load(){
+  const f=filters();
+  try{
+    const j=await fetchLive(f); LIVE=true;
+    ALLROWS=f.country?applyClientFilter(j.messages,{country:f.country}):j.messages;
+    renderMsg(ALLROWS,j.total); setSrc(true);
+  }catch(e){
+    LIVE=false; setSrc(false);
+    ALLROWS=applyClientFilter(SAMPLE,f);
+    renderMsg(ALLROWS,ALLROWS.length);
+  }
+  buildCountryOptions();
+  renderChannelCounts();
+  if(CURTAB==='room')renderRooms();
+}
+
+function setSrc(live){
+  $('srcdot').className='dot'+(live?'':' sample');
+  $('srclabel').textContent=live?'서버 실데이터 연결됨 (/api/messenger/messages)':'표본(합성) 데이터 — 서버 미연결 상태의 화면 미리보기';
+}
+
+function pill(ch){const c=CH[ch]||{ko:ch,cls:'gray'};return `<span class="pill ${c.cls}">${esc(c.ko)}</span>`;}
+function dirPill(d){if(d==='in')return '<span class="pill in">받음</span>';if(d==='out')return '<span class="pill out">보냄</span>';return '<span class="pill gray">—</span>';}
+
+function renderMsg(rows,total){
+  const tb=$('msg-body');
+  if(!rows.length){tb.innerHTML='<tr><td colspan="7"><div class="empty">조건에 맞는 글이 없습니다.</div></td></tr>';$('pager').innerHTML='';$('tabmeta').textContent='';return;}
+  tb.innerHTML=rows.map((m,i)=>`<tr data-i="${i}">
+    <td class="time num">${fmt(m.created_at)}</td>
+    <td>${pill(m.channel)}</td>
+    <td class="room">${esc(m.chatroom)}</td>
+    <td>${esc(m.sender||'—')}</td>
+    <td>${dirPill(m.direction)}</td>
+    <td class="msg">${esc(m.message)}</td>
+    <td><span class="pill gray">${esc(TYPE[m.message_type]||m.message_type||'글')}</span></td>
+  </tr>`).join('');
+  [...tb.querySelectorAll('tr')].forEach(tr=>tr.onclick=()=>{tb.querySelectorAll('tr').forEach(x=>x.classList.remove('sel'));tr.classList.add('sel');showDetail(rows[+tr.dataset.i]);});
+  $('tabmeta').textContent=LIVE?`전체 ${total.toLocaleString()}건 중 ${rows.length}건 표시`:`표본 ${rows.length}건`;
+  renderPager(total);
+}
+
+function renderPager(total){
+  const p=$('pager'); if(!LIVE){p.innerHTML='';return;}
+  const pages=Math.max(1,Math.ceil(total/PAGESIZE));
+  p.innerHTML=`<button id="prev" ${PAGE<=0?'disabled':''}>◀ 이전</button>
+    <span class="num">${PAGE+1} / ${pages}</span>
+    <button id="next" ${PAGE>=pages-1?'disabled':''}>다음 ▶</button>`;
+  $('prev').onclick=()=>{if(PAGE>0){PAGE--;load();}};
+  $('next').onclick=()=>{if(PAGE<pages-1){PAGE++;load();}};
+}
+
+function showDetail(m){
+  const country=guessCountry(m.chatroom,m.message)||'미상';
+  $('drawer').innerHTML=`
+    <h3>${pill(m.channel)} ${esc(m.chatroom)}</h3>
+    <div class="sub num">${fmt(m.created_at)}</div>
+    <dl class="kv">
+      <dt>보낸 사람</dt><dd>${esc(m.sender||'—')} ${dirPill(m.direction)}</dd>
+      <dt>나라(추정)</dt><dd>${esc(country)}</dd>
+      <dt>종류</dt><dd>${esc(TYPE[m.message_type]||m.message_type||'글')}</dd>
+      ${m.attachment_name?`<dt>첨부</dt><dd>${esc(m.attachment_name)}</dd>`:''}
+      <dt>가져온 법</dt><dd>${esc(m.source||m.collector||'—')}</dd>
+      <dt>글번호</dt><dd class="num">${esc(m.external_message_id||('표본#'+m.id))}</dd>
+    </dl>
+    <div class="body">${esc(m.message)}</div>
+    <div class="note">이 조회 화면은 <b>저장된 글을 찾아보는 용도</b>입니다. 전산 등록·발송·승인과 무관하며, 나라·업무 분류 확정은 업무분석(nenova-work-features) 단계에서 ERP 농장 마스터로 매칭합니다.</div>`;
+}
+
+function buildCountryOptions(){
+  const sel=$('f-country'); const cur=sel.value;
+  const set=new Set(ALLROWS.map(m=>guessCountry(m.chatroom,m.message)).filter(Boolean));
+  sel.innerHTML='<option value="">전체</option>'+[...set].sort().map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  sel.value=cur;
+}
+function renderChannelCounts(){
+  const c={whatsapp:0,wechat:0,kakao:0};for(const m of ALLROWS)if(c[m.channel]!=null)c[m.channel]++;
+  $('chcount').innerHTML='<h2 style="margin-bottom:8px">현재 화면 건수</h2>'+
+    Object.entries(CH).map(([k,v])=>`<div class="chrow"><span>${v.ko}</span><span class="c num">${c[k]||0}</span></div>`).join('')+
+    `<div class="chrow" style="border-top:1px solid var(--line2);margin-top:6px;padding-top:8px"><span>합계</span><span class="c num">${ALLROWS.length}</span></div>`;
+}
+
+async function renderRooms(){
+  let rooms;
+  if(LIVE){ try{ const r=await fetch('/api/messenger/rooms',{headers:{'Cache-Control':'no-store'}}); rooms=(await r.json()).rooms||[]; }catch{ rooms=sampleRooms(SAMPLE); } }
+  else rooms=sampleRooms(applyClientFilter(SAMPLE,filters()));
+  const tb=$('room-body');
+  if(!rooms.length){tb.innerHTML='<tr><td colspan="7"><div class="empty">방이 없습니다.</div></td></tr>';return;}
+  tb.innerHTML=rooms.map(r=>`<tr>
+    <td>${pill(r.channel)}</td><td class="room">${esc(r.chatroom)}</td>
+    <td class="cc">${esc(guessCountry(r.chatroom,'')||'—')}</td>
+    <td class="num">${(+r.message_count).toLocaleString()}</td>
+    <td class="num">${r.sender_count||'—'}</td>
+    <td class="time num">${fmt(r.first_message)}</td><td class="time num">${fmt(r.last_message)}</td>
+  </tr>`).join('');
+  [...tb.querySelectorAll('tr')].forEach((tr,i)=>tr.onclick=()=>{$('f-room').value=rooms[i].chatroom;switchTab('msg');PAGE=0;load();});
+}
+
+function switchTab(t){
+  CURTAB=t;
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
+  $('view-msg').style.display=t==='msg'?'':'none';
+  $('view-room').style.display=t==='room'?'':'none';
+  if(t==='room')renderRooms();
+}
+
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+$('apply').onclick=()=>{PAGE=0;load();};
+$('reset').onclick=()=>{['f-channel','f-country','f-room','f-sender','f-q','f-start','f-end'].forEach(id=>$(id).value='');PAGE=0;load();};
+['f-room','f-sender','f-q'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter'){PAGE=0;load();}}));
+$('f-channel').onchange=()=>{PAGE=0;load();};$('f-country').onchange=()=>{PAGE=0;load();};
+load();
+</script>
+</body>
+</html>

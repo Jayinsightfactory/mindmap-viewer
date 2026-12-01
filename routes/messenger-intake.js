@@ -206,7 +206,9 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
       await ensureTables(db);
 
-      const { channel, chatroom, chat_id: chatId, externalMessageId, startDate, endDate, limit, offset } = req.query;
+      const { channel, chatroom, chat_id: chatId, externalMessageId, sender, q, startDate, endDate, limit, offset } = req.query;
+      // q=키워드(글 내용 부분검색) · sender=보낸사람 부분검색 — 2026-12-01 조회 화면용 추가. 둘 다 ILIKE, 특수문자는 리터럴로 처리.
+      const likeLiteral = (v) => String(v).slice(0, 120).replace(/[\\%_]/g, (c) => `\\${c}`);
       const conditions = [];
       const params = [];
       if (channel !== undefined) {
@@ -219,6 +221,8 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
         if (!channel || typeof externalMessageId !== 'string' || !externalMessageId || externalMessageId.length > 200) return res.status(400).json({ error: 'exact lookup requires channel and externalMessageId' });
         params.push(externalMessageId); conditions.push(`external_message_id = $${params.length}`);
       }
+      if (sender) { params.push(`%${likeLiteral(sender)}%`); conditions.push(`sender ILIKE $${params.length} ESCAPE '\\'`); }
+      if (q && String(q).trim()) { params.push(`%${likeLiteral(String(q).trim())}%`); conditions.push(`message ILIKE $${params.length} ESCAPE '\\'`); }
       for (const [value, op] of [[startDate, '>='], [endDate, '<=']]) {
         if (value === undefined) continue;
         if (Number.isNaN(Date.parse(String(value)))) return res.status(400).json({ error: 'bad date' });
