@@ -2658,3 +2658,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: 사장님 승인 후 PR 머지 및 자동 배포(직원 PC Orbit 데몬 자동 갱신 + v2 1회 재백필), 중지/미확인 PC(정재훈·조현욱) 상태 점검
 4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 6/6 PASS, `npm test` 49/49 suites (498/498 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 업로드 재실행 및 `nenovaweb.com` 적재 확인
 5. 주의/잠금: `src/work-drive-onedrive.js`(PR #102) 및 `PERSONAL_RE` 개인정보 보호 규칙은 건드리지 않음. 승인 전 머지·원격 명령 금지
+
+## 2026-12-02 업무 파일 백필 과부하 재발 방지(올린 파일 디스크 기억·백필 20초 간격·429 대기) — Draft PR, 합치기 전 사장님 승인 필요
+- 요약: #167(BACKFILL_VERSION=2) 뒤 직원 PC가 1,000개씩 1.2초 간격(실측 분당 49.4건/PC)으로 drive-ingest 에 올리고, 「올린 파일」을 메모리에만 기억해 재시작마다 같은 파일을 다시 보냄(실측 40개 중 40개 재전송). 서버가 429 를 주면 완료 표식이 안 써져 재시작마다 처음부터 반복. `src/work-file-uploader.js`: ① `~/.orbit/drive-upload-ledger.json` 에 경로+크기+수정시각·SHA-256 기억(원자적 쓰기, 깨지면 빈 상태) ② 백필 간격 기본 20초(+0~50% 무작위)·자동 시작 2분+0~30분 무작위·명령 백필 0~5분 무작위·실시간 우선 ③ 429/503 Retry-After 준수, 백필 지수 백오프(20s→최대 30분), 실시간 파일은 429 로 버리지 않고 72시간·500건 상한 대기열 ④ 4xx 거절도 기억(같은 내용 재전송 안 함). `server.js` nenova-ingest-config 에 `DRIVE_BACKFILL_INTERVAL_SEC`·`DRIVE_BACKFILL_PAUSED` 조절값(직원 PC 재시작 없이 10분 내 반영). 연결 목표: g07.
+- 검색어: work-file-uploader drive-ingest 429 Retry-After backfill 백필 과부하 ledger drive-upload-ledger BACKFILL_VERSION DRIVE_BACKFILL_PAUSED DRIVE_BACKFILL_INTERVAL_SEC 네노바웹 재시작
+1. 작업 위치: mindmap-viewer / cld/backfill-throttle / C:\Users\USER\mv-cld-backfill-throttle / Draft PR (번호는 PR 본문 참고)
+2. 완료된 것: src/work-file-uploader.js, server.js(조절값 2개), tests/unit/work-file-uploader-throttle.test.js(신규 9개)
+3. 남은 할 일: 사장님 승인 → 평일 08:30~18:20 밖에 합치기 → 카나리 1대 확인 → 확대. #171 이 BACKFILL_VERSION=3 으로 올리므로 이 PR 먼저/같이 반영해야 함(아니면 같은 폭주 재발). 서버(nenova-erp-ui)에 본문 없이 해시만 묻는 길 추가 권장
+4. 검증 상태: 시험 15/15 통과(1,000개 분당 최대 3건·평균 2.4건, 재시작 뒤 재전송 0건, 429 백오프 20/40/80초, 실시간 429 4회 뒤 전송), 전체 516 중 2 실패(private-ready-and-backup-guard — 본편 main 에서도 같은 2건 실패 확인). 미검증: 실제 직원 PC·운영 네노바웹에서의 동작, 배포 첫 회차(기억 파일이 비어 있음) 부하
+5. 주의/잠금: #171(같은 파일·server.js 같은 줄 수정)과 충돌 예정 — 나중에 합치는 쪽이 BACKFILL_VERSION 을 올리지 말 것. 연결 목표: g07 / 학습 반영: 없음
