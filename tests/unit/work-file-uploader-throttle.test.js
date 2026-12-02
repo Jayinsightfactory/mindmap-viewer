@@ -216,6 +216,22 @@ describe('work-file-uploader 과부하 방지', () => {
     } finally { server.removeAllListeners('request'); server.on('request', orig); }
   });
 
+  test('큰 파일(20MB 이상)은 백필 맨 뒤, 최근 10분 안에 429가 있으면 보내지 않고 기다림', async () => {
+    const dir = path.join(tmp, 'Desktop');
+    fs.mkdirSync(dir, { recursive: true });
+    const big = path.join(dir, '48차 발주_big.zip');
+    fs.writeFileSync(big, Buffer.alloc(21 * 1024 * 1024, 3));
+    makeFiles(dir, 2);
+    fs.utimesSync(big, new Date(), new Date(Date.now() + 60000)); // 가장 최신이어도 뒤로
+    plan = [{ status: 429, retryAfter: 5 }];
+    const r = await up.backfill({ startJitterSec: 0 });
+    expect(r).toMatchObject({ ok: true, sent: 3 });
+    expect(posts).toHaveLength(4);
+    expect(posts.at(-1).size).toBeGreaterThan(21 * 1024 * 1024); // 마지막이 큰 파일
+    expect(posts.slice(0, 3).every((p) => p.size < 1024 * 1024)).toBe(true);
+    expect(posts.at(-1).at - posts[0].at).toBeGreaterThanOrEqual(10 * 60 * 1000); // 429 뒤 10분 조용해진 다음
+  });
+
   test('자동 백필은 전부 정리(전송·중복·거절)됐을 때만 완료 표식을 쓴다', async () => {
     makeFiles(path.join(tmp, 'Desktop'), 3);
     plan = [{ status: 400 }]; // 4xx 는 다시 보내도 같으므로 '정리됨'

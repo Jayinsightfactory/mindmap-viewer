@@ -2659,11 +2659,21 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 6/6 PASS, `npm test` 49/49 suites (498/498 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 업로드 재실행 및 `nenovaweb.com` 적재 확인
 5. 주의/잠금: `src/work-drive-onedrive.js`(PR #102) 및 `PERSONAL_RE` 개인정보 보호 규칙은 건드리지 않음. 승인 전 머지·원격 명령 금지
 
+## 2026-12-02 업무 드라이브 PC 수집기·인벤토리·스냅샷 25MB 상한 제거 및 스트리밍 전환
+- 요약: `server.js` `/api/daemon/nenova-ingest-config`의 `maxMB`를 `0`으로 변경하고, `src/work-file-uploader.js`의 `MAX_BYTES`를 `Infinity`·`BACKFILL_VERSION`을 `3`으로 상향해 배포 후 기존 25MB 초과 누락 파일이 1회 재수집되도록 했다. `hashFileStream`·`openFileBlob`(Node 20+ `fs.openAsBlob`, Node 18 폴백)·`uploadTimeoutMs`(120초~10분 가변)를 `src/work-file-uploader.js`·`src/work-drive-inventory.js`·`src/egress-monitor.js`(`SNAP_MAX = Infinity`)에 적용하고 단위 테스트를 보강했다. 연결 목표: `g07`.
+- 검색어: work-file-uploader work-drive-inventory egress-monitor MAX_BYTES SNAP_MAX Infinity BACKFILL_VERSION hashFileStream openFileBlob uploadTimeoutMs maxMB 25MB 무제한
+1. 작업 위치: `mindmap-viewer` / `feat/workdrive-unlimited-file-size` / `C:\Users\USER\mv-agy-workdrive-unlimited` / PR 생성(미머지)
+2. 완료된 것: `server.js`, `src/work-file-uploader.js`, `src/work-drive-inventory.js`, `src/egress-monitor.js`, `tests/unit/work-file-uploader.test.js` 수정
+3. 남은 일: `nenova-erp-ui` 서버·Nginx 무제한 PR 머지·배포 완료 확인 후, 사장님 승인 받아 본 PR 머지·배포(순서 엄수)
+4. 검증 상태: `node --check server.js` PASS, `tests/work-file-uploader.check.js` PASS, `tests/work-drive-inventory.check.js` PASS, `tests/unit/work-file-uploader.test.js` 8/8 PASS(26MB 스트리밍 해시·인벤토리 포함), `npm test` 49/49 suites (509/509 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 >25MB 파일 업로드
+5. 주의/잠금: `nenova-erp-ui` 무제한 변경이 먼저 배포되기 전에는 본 PR 머지 금지(구 서버 Nginx 32m에서 413 재시도 유발). Node 18 `fs.openAsBlob` 미지원 폴백 유지
+
 ## 2026-12-02 업무 파일 백필 과부하 재발 방지(올린 파일 디스크 기억·백필 20초 간격·429 대기) — Draft PR, 합치기 전 사장님 승인 필요
 - 요약: #167(BACKFILL_VERSION=2) 뒤 직원 PC가 1,000개씩 1.2초 간격(실측 분당 49.4건/PC)으로 drive-ingest 에 올리고, 「올린 파일」을 메모리에만 기억해 재시작마다 같은 파일을 다시 보냄(실측 40개 중 40개 재전송). 서버가 429 를 주면 완료 표식이 안 써져 재시작마다 처음부터 반복. `src/work-file-uploader.js`: ① `~/.orbit/drive-upload-ledger.json` 에 경로+크기+수정시각·SHA-256 기억(원자적 쓰기, 깨지면 빈 상태) ② 백필 간격 기본 20초(+0~50% 무작위)·자동 시작 2분+0~30분 무작위·명령 백필 0~5분 무작위·실시간 우선 ③ 429/503 Retry-After 준수, 백필 지수 백오프(20s→최대 30분), 실시간 파일은 429 로 버리지 않고 72시간·500건 상한 대기열 ④ 4xx 거절도 기억(같은 내용 재전송 안 함). `server.js` nenova-ingest-config 에 `DRIVE_BACKFILL_INTERVAL_SEC`·`DRIVE_BACKFILL_PAUSED` 조절값(직원 PC 재시작 없이 10분 내 반영). 연결 목표: g07.
 - 검색어: work-file-uploader drive-ingest 429 Retry-After backfill 백필 과부하 ledger drive-upload-ledger BACKFILL_VERSION DRIVE_BACKFILL_PAUSED DRIVE_BACKFILL_INTERVAL_SEC 네노바웹 재시작
-1. 작업 위치: mindmap-viewer / cld/backfill-throttle / C:\Users\USER\mv-cld-backfill-throttle / Draft PR (번호는 PR 본문 참고)
-2. 완료된 것: src/work-file-uploader.js, server.js(조절값 2개), tests/unit/work-file-uploader-throttle.test.js(신규 9개)
-3. 남은 할 일: 사장님 승인 → 평일 08:30~18:20 밖에 합치기 → 카나리 1대 확인 → 확대. #171 이 BACKFILL_VERSION=3 으로 올리므로 이 PR 먼저/같이 반영해야 함(아니면 같은 폭주 재발). 서버(nenova-erp-ui)에 본문 없이 해시만 묻는 길 추가 권장
-4. 검증 상태: 시험 15/15 통과(1,000개 분당 최대 3건·평균 2.4건, 재시작 뒤 재전송 0건, 429 백오프 20/40/80초, 실시간 429 4회 뒤 전송), 전체 516 중 2 실패(private-ready-and-backup-guard — 본편 main 에서도 같은 2건 실패 확인). 미검증: 실제 직원 PC·운영 네노바웹에서의 동작, 배포 첫 회차(기억 파일이 비어 있음) 부하
-5. 주의/잠금: #171(같은 파일·server.js 같은 줄 수정)과 충돌 예정 — 나중에 합치는 쪽이 BACKFILL_VERSION 을 올리지 말 것. 연결 목표: g07 / 학습 반영: 없음
+- 18:31 #171(25MB 상한 제거·스트리밍·BACKFILL_VERSION 3) 본편 합쳐짐 → origin/main 병합(rebase 없음). 충돌 3파일: work-file-uploader.js(우리 쪽 기준에 #171 hashFileStream·openFileBlob·uploadTimeoutMs·MAX_BYTES=Infinity·VERSION 3 재적용), server.js(maxMB:0 + 조절값), WORK_MEMORY.md(둘 다 유지). 큰 파일 보호 추가: 앞단 버퍼링 프록시 뒤에서는 429여도 200MB 전부 전송됨(실측) → 백필에서 20MB 이상은 맨 뒤 + 최근 10분 429·5xx 없을 때만.
+1. 작업 위치: mindmap-viewer / cld/backfill-throttle / C:\Users\USER\mv-cld-backfill-throttle / Draft PR #172
+2. 완료된 것: src/work-file-uploader.js, server.js(조절값 2개, maxMB 0 유지), tests/unit/work-file-uploader-throttle.test.js(신규 11개)
+3. 남은 할 일: 사장님 승인 → 평일 08:30~18:20 밖에 합치기 → 카나리 1대 확인 → 확대. #171 이 이미 본편(VERSION 3)이라 다음 배포 때 v3 백필이 모든 PC에서 다시 돈다 — 이 PR이 같이 나가야 1.2초 간격 폭주를 막음. 서버(nenova-erp-ui)에 본문 없이 해시만 묻는 길 추가 권장
+4. 검증 상태: (병합 후) 시험 17/17 통과(1,000개·빈 원장 첫 실행 분당 최대 3건·평균 2.4건, 재시작 뒤 0건), 전체 518 중 516 통과(private-ready-and-backup-guard 2건은 본편 기존 실패), 큰 파일 429 실측: 직접 응답이면 0.1MB 만 전송·버퍼링 프록시면 200MB 전부. 미검증: 실제 직원 PC·운영 네노바웹 동작, 운영 앞단 프록시 버퍼링 설정
+5. 주의/잠금: #171 병합 완료로 충돌 해소. 이후 누구도 이 PR 없이 BACKFILL_VERSION 을 올리지 말 것. 연결 목표: g07 / 학습 반영: 없음

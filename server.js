@@ -1199,7 +1199,7 @@ app.get('/api/daemon/nenova-ingest-config', async (req, res) => {
   } catch (e) { return res.status(500).json({ enabled: false, reason: e.message }); }
   // 업무 파일 백필 조절(직원 PC 재시작 없이 최대 10분 안에 반영): DRIVE_BACKFILL_INTERVAL_SEC(5~600, 기본 20) / DRIVE_BACKFILL_PAUSED=1 이면 백필 멈춤(실시간 저장 파일은 계속)
   const backfillIntervalSec = Number(process.env.DRIVE_BACKFILL_INTERVAL_SEC) || undefined, backfillPaused = process.env.DRIVE_BACKFILL_PAUSED === '1';
-  res.json({ enabled: true, url, token, userId, userName, maxMB: 25, pollMin: 10, backfillIntervalSec, backfillPaused });
+  res.json({ enabled: true, url, token, userId, userName, maxMB: 0, pollMin: 10, backfillIntervalSec, backfillPaused });
 });
 
 // [2026-11-30 보안] 이 주소에는 자격 검사가 없어, 주소를 아는 누구나 서비스 계정 개인키(credentialsJson)를

@@ -3,8 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const crypto = require('node:crypto');
-const { decide, getWatchRoots } = require('./work-file-uploader');
+const { decide, getWatchRoots, hashFileStream } = require('./work-file-uploader');
 
 // Inventory uses the same file gates as the uploader. Only hashes and extensions
 // leave the device. A separate end record distinguishes partial runs.
@@ -29,11 +28,11 @@ async function inventory(report, roots = getWatchRoots().map(r => (typeof r === 
       let row;
       try {
         const st = await fs.stat(file);
-        if (st.size < 1024 || st.size > 25 * 1024 * 1024) continue;
-        const buf = await fs.readFile(file);
+        if (st.size < 1024) continue;
+        const sha = await hashFileStream(file);
         const after = await fs.stat(file);
-        if (st.mtimeMs !== after.mtimeMs || st.size !== buf.length) { summary.unreadable++; continue; }
-        row = [crypto.createHash('sha256').update(buf).digest('hex'), path.extname(file).toLowerCase(), st.size, level];
+        if (st.mtimeMs !== after.mtimeMs || st.size !== after.size) { summary.unreadable++; continue; }
+        row = [sha, path.extname(file).toLowerCase(), st.size, level];
       } catch { summary.unreadable++; continue; }
       rows.push(row);
       summary.files++;
