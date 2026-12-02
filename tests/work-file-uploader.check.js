@@ -61,6 +61,16 @@ assert.equal(decide({ filename: 'sheet1.xlsx', fullPath: 'C:\\Users\\u\\Document
 // 개인 폴더 오탐 방지: 폴더에 개인 신호가 있으면 폴더 신호를 쓰지 않는다
 assert.equal(decide({ filename: 'sheet1.xlsx', fullPath: 'C:\\Users\\u\\Documents\\급여 발주\\sheet1.xlsx' }), 'no-signal');
 
+// ── 2026-12-02 실측 누락 표본 보강 ───────────────────────────────────────
+assert.equal(decide({ filename: '수입수량 (9월).xlsx' }), 'ok');
+assert.equal(decide({ filename: '수입수량 (10월).xlsx' }), 'ok');
+assert.equal(decide({ filename: '호텔 잔량.txt' }), 'ok');
+assert.equal(decide({ filename: 'Snenova26120212560.pdf' }), 'ok');
+assert.equal(decide({ filename: 'cataLOGO.xlsx' }), 'ok');
+assert.equal(decide({ filename: 'FL68KFM75D8G547.xlsx' }), 'junk');
+assert.equal(decide({ filename: 'untitled.xlsx' }), 'junk');
+assert.equal(decide({ filename: '제목 없음.xlsx' }), 'junk');
+
 // 개인 파일 규칙은 완화하지 않았다(회귀 확인)
 assert.equal(decide({ filename: '여권사본.pdf' }), 'personal');
 assert.equal(decide({ filename: '계약서.docx' }), 'personal');

@@ -31,7 +31,7 @@ const MIN_BYTES = 1024, MAX_BYTES = 25 * 1024 * 1024;
 // 차수 표기: 기존 '38-2'/'3802'/'38차' 에 더해 '38주차'/'38W'/'제38차'/'2026-38-2'(연-주차-서브) 를 인정.
 const CYCLE_RE = /(?:^|[^\d])\d{2}\s*[-_]\s*0?\d(?!\d)|(?:^|[^\dA-Za-z])\d{2}0?\d(?=차|_|\s|\.)|(?:^|[^\d])\d{2}\s*차(?!수)|(?:^|[^\d])\d{1,2}\s*주\s*차|(?:^|[^\dA-Za-z])\d{2}\s*[Ww](?![A-Za-z])|제\s*\d{1,3}\s*차|(?:^|[^\d])20\d{2}\s*[-_]\s*\d{1,2}\s*[-_]\s*\d/; // 영문 뒤 숫자(무작위 ID 'G547')는 차수 아님
 // 업무 신호(한/영/스페인어). 스페인어 거래처(가브리엘 등) 파일명 대응: factura/cotización/remesa/remision/guia/pedido/envio…
-const WORK_RE = /발주|입고|출고|분배|원가|운임|견적|명세|결의|송금|외화|정산|매출|재고|물량|취합|인보이스|invoice|proforma|packing|list|order|pedido|awb|phyto|불량|quality|claim|클레임|holex|farm|농장|수국|장미|카네이션|알스트로|출고내역|거래명세|세금계산|면장|통관|도착원가|freight|arrival|shipment|factura|cotizaci[oó]n|cotizacion|remesa|remisi[oó]n|remision|gu[ií]a|envio|env[ií]o|hub\b/i;
+const WORK_RE = /발주|입고|출고|분배|원가|운임|견적|명세|결의|송금|외화|정산|매출|재고|물량|취합|인보이스|invoice|proforma|packing|list|order|pedido|awb|phyto|불량|quality|claim|클레임|holex|farm|농장|수국|장미|카네이션|알스트로|출고내역|거래명세|세금계산|면장|통관|도착원가|freight|arrival|shipment|factura|cotizaci[oó]n|cotizacion|remesa|remisi[oó]n|remision|gu[ií]a|envio|env[ií]o|hub\b|수입수량|수입|단가|가격표|청구|잔량|품목|출하|입항|검역|세관|관세|선적|물류비|판매현황|판매|주문|물량표|차감|배송|납품|손익|예산|결산|보고서|사업자등록|입금내역|사용내역|위임장|콜카장|콜롬비아|에콰도르|네노바|라움|카탈로그|패킹|컨펌|계산서|하자|품질|이슈|snenova|nenova|raum|catalog|catalogue|estimate|quotation|customs|shipping|confirm|defect|reclamo|credito|credit|settle|colombia|ecua|rosas?\b|clavel|alstro|hortensia|hydrangea|\bci\b|\bco\b|\bbl\b|b\/l|\bpl\b|tiba/i;
 const PERSONAL_RE = /계약|contrato|contract|이력서|resume|cv\b|급여|연봉|월급|개인|사진|photo|가족|병원|진단|처방|보험|여권|passport|주민|신분증|통장|카드명세|카드내역|대출|연말정산|세금신고|KakaoTalk_\d|screenshot|스크린샷|캡처|capture|메모\b|note\b|일기|편지/i;
 const JUNK_RE = /^[a-z]{6,}(\.\w+)?$|^[A-Za-z0-9]{12,}\.\w+$|^new\s|^제목 없음|^무제|^untitled/i; // aaaaaa… / 무작위 ID(FL68KFM75D8G547) / 새 파일
 
@@ -57,21 +57,86 @@ function _sample(reason, name) {
 const _retry = new Map();     // fullPath → { tries, evt } — 잠긴 파일·네트워크 실패는 5분 뒤 최대 3회 재시도
 const RETRY_MS = 5 * 60 * 1000, RETRY_MAX = 3;
 const BACKFILL_MARK = path.join(os.homedir(), '.orbit', 'drive-backfill-done.json'); // 기존 파일 일괄 업로드 1회 완료 표식
+const BACKFILL_VERSION = 2;
+
+function _realPathKey(dir) {
+  try { return fs.realpathSync(dir).toLowerCase(); }
+  catch { return path.resolve(dir).toLowerCase(); }
+}
+
+function getWatchRoots(home = os.homedir(), env = process.env) {
+  const out = [];
+  const seen = new Set();
+  const pushRoot = (dir, isBaseLocal) => {
+    if (!dir) return;
+    try {
+      if (!fs.statSync(dir).isDirectory()) return;
+    } catch { return; }
+    const key = _realPathKey(dir);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ root: dir, isBaseLocal });
+  };
+
+  for (const folder of ['Desktop', 'Documents', 'Downloads']) {
+    pushRoot(path.join(home, folder), true);
+  }
+
+  const oneDriveBases = [
+    env && env.OneDrive,
+    env && env.OneDriveCommercial,
+    env && env.OneDriveConsumer,
+    path.join(home, 'OneDrive'),
+  ];
+  try {
+    for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^OneDrive - /i.test(entry.name)) {
+        oneDriveBases.push(path.join(home, entry.name));
+      }
+    }
+  } catch {}
+
+  const baseSeen = new Set();
+  for (const base of oneDriveBases) {
+    if (!base) continue;
+    let ok = false;
+    try { ok = fs.statSync(base).isDirectory(); } catch {}
+    if (!ok) continue;
+    const bKey = _realPathKey(base);
+    if (baseSeen.has(bKey)) continue;
+    baseSeen.add(bKey);
+    for (const known of ['Desktop', '바탕 화면', 'Documents', '문서']) {
+      pushRoot(path.join(base, known), false);
+    }
+  }
+
+  return out;
+}
+
+function isBackfillDone(markPath = BACKFILL_MARK) {
+  try {
+    if (!fs.existsSync(markPath)) return false;
+    const data = JSON.parse(fs.readFileSync(markPath, 'utf8'));
+    return Number(data && data.version) >= BACKFILL_VERSION;
+  } catch {
+    return false;
+  }
+}
 
 function init({ serverUrl, token }) {
   // Nested saves do not reach the shallow polling watcher. Send only eligible
   // change events to the drive uploader; never enumerate existing files here.
   if (process.platform === 'win32') {
-    for (const folder of ['Desktop', 'Documents', 'Downloads']) {
-      const root = path.join(os.homedir(), folder);
+    for (const { root, isBaseLocal } of getWatchRoots()) {
       try {
         const watcher = fs.watch(root, { recursive: true, persistent: false }, (eventType, relative) => {
           if (typeof relative !== 'string') return;
           const parts = relative.split(/[\\/]/);
-          if (parts.length < 2 || parts.some(part => !part || part.startsWith('.') || /^(node_modules|AppData)$/i.test(part))) return;
+          const minParts = isBaseLocal ? 2 : 1;
+          if (parts.length < minParts || parts.some(part => !part || part.startsWith('.') || /^(node_modules|AppData)$/i.test(part))) return;
           const filename = parts.at(-1);
-          if (decide({ filename }) !== 'ok') return;
           const fullPath = path.join(root, relative);
+          if (decide({ filename, fullPath }) !== 'ok') return;
           // Skip junctions and symlinks leaving the watched business folders.
           fs.realpath(fullPath, (error, real) => {
             if (error || path.relative(root, real).split(path.sep)[0] === '..' || path.isAbsolute(path.relative(root, real))) return;
@@ -89,8 +154,8 @@ function init({ serverUrl, token }) {
   setInterval(drainRetries, RETRY_MS).unref?.();
   // 기존 파일 일괄 업로드는 PC당 1회 자동(서버에서 기능이 켜져 있을 때만). 완료 표식이 있으면 건너뛴다. 재실행은 서버 명령 drive-backfill.
   setTimeout(async () => {
-    try { const cfg = await _config(); if (fs.existsSync(BACKFILL_MARK)) return; if (!cfg || !cfg.enabled) return; // 설정은 마커와 무관하게 먼저 받는다(health 통계가 'not-fetched'로 진단을 가리지 않게)
-      const r = await backfill({}); _stats.lastBackfill = { at: new Date().toISOString(), auto: true, ...r, stats: undefined }; if (r && r.ok) fs.writeFileSync(BACKFILL_MARK, JSON.stringify(_stats.lastBackfill));
+    try { const cfg = await _config(); if (isBackfillDone()) return; if (!cfg || !cfg.enabled) return; // 설정은 마커와 무관하게 먼저 받는다(health 통계가 'not-fetched'로 진단을 가리지 않게)
+      const r = await backfill({}); _stats.lastBackfill = { at: new Date().toISOString(), auto: true, version: BACKFILL_VERSION, ...r, stats: undefined }; if (r && r.ok) fs.writeFileSync(BACKFILL_MARK, JSON.stringify(_stats.lastBackfill));
     } catch (e) { _stats.lastError = 'auto-backfill: ' + e.message; console.warn('[work-file-uploader] 자동 backfill 실패:', e.message); }
   }, 2 * 60 * 1000).unref?.();
 }
@@ -212,7 +277,7 @@ function getStats() { return { ..._stats, enabled: !!(_cfg && _cfg.enabled), cfg
 // 같은 게이트(decide)를 통과하는 파일만, 최근 maxAgeDays 내 수정본만, 초당 1건 간격으로 올린다(서버·PC 부하 방지).
 // 중복(sha)은 서버가 걸러 주므로 여러 번 실행해도 안전하다.
 let _backfillRunning = false;
-async function backfill({ depth = 3, maxFiles = 1000, maxAgeDays = 548, dryRun = false } = {}) {
+async function backfill({ depth = 4, maxFiles = 1000, maxAgeDays = 548, dryRun = false } = {}) {
   const cfg = await _config(); if (!cfg || !cfg.enabled) { _stats.lastBackfill = { at: new Date().toISOString(), ok: false, reason: 'not-enabled' }; return { ok: false, reason: 'not-enabled' }; }
   if (_backfillRunning) return { ok: false, reason: 'already-running' };
   _backfillRunning = true;
@@ -224,7 +289,7 @@ async function backfill({ depth = 3, maxFiles = 1000, maxAgeDays = 548, dryRun =
 }
 
 async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
-  const home = os.homedir(); const roots = ['Desktop', 'Documents', 'Downloads'].map((d) => path.join(home, d));
+  const home = os.homedir(); const roots = getWatchRoots().map((r) => r.root);
   const cut = Date.now() - maxAgeDays * 86400e3; const found = [];
   const walk = (dir, d) => {
     if (d > depth || found.length >= maxFiles * 3) return;
@@ -233,7 +298,7 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
       if (e.name.startsWith('.') || e.name.startsWith('~$') || /^(node_modules|\.git|AppData)$/i.test(e.name)) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) { walk(full, d + 1); continue; }
-      if (!e.isFile() || decide({ filename: e.name }) !== 'ok') continue;
+      if (!e.isFile() || decide({ filename: e.name, fullPath: full }) !== 'ok') continue;
       let st; try { st = fs.statSync(full); } catch { continue; }
       if (st.size < MIN_BYTES || st.size > MAX_BYTES || st.mtimeMs < cut) continue;
       found.push({ full, name: e.name, mtime: st.mtimeMs });
@@ -251,9 +316,9 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
     n++; await new Promise((r) => setTimeout(r, 1200));
   }
   const s = getStats();
-  _stats.lastBackfill = { at: new Date().toISOString(), ok: confirmed === found.length, candidates: found.length, attempted: n, confirmed };
+  _stats.lastBackfill = { at: new Date().toISOString(), version: BACKFILL_VERSION, ok: confirmed === list.length, candidates: found.length, attempted: n, confirmed };
   console.log(`[work-file-uploader] backfill 완료: 시도 ${n}, 누적 업로드 ${s.uploaded}, 중복 ${s.skippedDup}, 실패 ${s.failed}`);
-  return { ok: confirmed === found.length, candidates: found.length, attempted: n, confirmed, stats: s };
+  return { ok: confirmed === list.length, candidates: found.length, attempted: n, confirmed, stats: s };
 }
 
-module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config };
+module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config, getWatchRoots, isBackfillDone, BACKFILL_VERSION };
