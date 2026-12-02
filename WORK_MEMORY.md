@@ -2658,3 +2658,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: 사장님 승인 후 PR 머지 및 자동 배포(직원 PC Orbit 데몬 자동 갱신 + v2 1회 재백필), 중지/미확인 PC(정재훈·조현욱) 상태 점검
 4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 6/6 PASS, `npm test` 49/49 suites (498/498 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 업로드 재실행 및 `nenovaweb.com` 적재 확인
 5. 주의/잠금: `src/work-drive-onedrive.js`(PR #102) 및 `PERSONAL_RE` 개인정보 보호 규칙은 건드리지 않음. 승인 전 머지·원격 명령 금지
+
+## 2026-12-02 업무 드라이브 PC 수집기·인벤토리·스냅샷 25MB 상한 제거 및 스트리밍 전환
+- 요약: `server.js` `/api/daemon/nenova-ingest-config`의 `maxMB`를 `0`으로 변경하고, `src/work-file-uploader.js`의 `MAX_BYTES`를 `Infinity`·`BACKFILL_VERSION`을 `3`으로 상향해 배포 후 기존 25MB 초과 누락 파일이 1회 재수집되도록 했다. `hashFileStream`·`openFileBlob`(Node 20+ `fs.openAsBlob`, Node 18 폴백)·`uploadTimeoutMs`(120초~10분 가변)를 `src/work-file-uploader.js`·`src/work-drive-inventory.js`·`src/egress-monitor.js`(`SNAP_MAX = Infinity`)에 적용하고 단위 테스트를 보강했다. 연결 목표: `g07`.
+- 검색어: work-file-uploader work-drive-inventory egress-monitor MAX_BYTES SNAP_MAX Infinity BACKFILL_VERSION hashFileStream openFileBlob uploadTimeoutMs maxMB 25MB 무제한
+1. 작업 위치: `mindmap-viewer` / `feat/workdrive-unlimited-file-size` / `C:\Users\USER\mv-agy-workdrive-unlimited` / PR 생성(미머지)
+2. 완료된 것: `server.js`, `src/work-file-uploader.js`, `src/work-drive-inventory.js`, `src/egress-monitor.js`, `tests/unit/work-file-uploader.test.js` 수정
+3. 남은 일: `nenova-erp-ui` 서버·Nginx 무제한 PR 머지·배포 완료 확인 후, 사장님 승인 받아 본 PR 머지·배포(순서 엄수)
+4. 검증 상태: `node --check server.js` PASS, `tests/work-file-uploader.check.js` PASS, `tests/work-drive-inventory.check.js` PASS, `tests/unit/work-file-uploader.test.js` 8/8 PASS(26MB 스트리밍 해시·인벤토리 포함), `npm test` 49/49 suites (509/509 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 >25MB 파일 업로드
+5. 주의/잠금: `nenova-erp-ui` 무제한 변경이 먼저 배포되기 전에는 본 PR 머지 금지(구 서버 Nginx 32m에서 413 재시도 유발). Node 18 `fs.openAsBlob` 미지원 폴백 유지
