@@ -71,6 +71,16 @@ assert.equal(decide({ filename: 'FL68KFM75D8G547.xlsx' }), 'junk');
 assert.equal(decide({ filename: 'untitled.xlsx' }), 'junk');
 assert.equal(decide({ filename: '제목 없음.xlsx' }), 'junk');
 
+// ── 2026-12-02 베트남 AWB · Royal Base · 숫자형 AWB · COO · PI · Payment ────
+assert.equal(decide({ filename: 'Payment 19 Nov ROYALBASE.pdf' }), 'ok');
+assert.equal(decide({ filename: 'RB-261123-006 (ICN).xls' }), 'ok');
+assert.equal(decide({ filename: '738-06004810.pdf' }), 'ok');
+assert.equal(decide({ filename: '081-6376-8316.pdf' }), 'ok');
+assert.equal(decide({ filename: '41177NENOVA_COO.pdf' }), 'ok');
+assert.equal(decide({ filename: '(PI) 20261123.pdf' }), 'ok');
+assert.equal(decide({ filename: '48-1 베트남 AWB ICN 24 NOV 2026 NENOVA.PDF' }), 'ok');
+assert.equal(decide({ filename: '010-1234-5678.pdf' }), 'no-signal');
+
 // 개인 파일 규칙은 완화하지 않았다(회귀 확인)
 assert.equal(decide({ filename: '여권사본.pdf' }), 'personal');
 assert.equal(decide({ filename: '계약서.docx' }), 'personal');

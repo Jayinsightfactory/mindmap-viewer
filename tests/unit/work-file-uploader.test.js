@@ -21,6 +21,17 @@ describe('work-file-uploader PC capture gaps', () => {
     expect(decide({ filename: 'cataLOGO.xlsx' })).toBe('ok');
   });
 
+  test('captures Vietnam AWB, Royal Base, COO, PI, Payment while guarding phone numbers', () => {
+    expect(decide({ filename: 'Payment 19 Nov ROYALBASE.pdf' })).toBe('ok');
+    expect(decide({ filename: 'RB-261123-006 (ICN).xls' })).toBe('ok');
+    expect(decide({ filename: '738-06004810.pdf' })).toBe('ok');
+    expect(decide({ filename: '081-6376-8316.pdf' })).toBe('ok');
+    expect(decide({ filename: '41177NENOVA_COO.pdf' })).toBe('ok');
+    expect(decide({ filename: '(PI) 20261123.pdf' })).toBe('ok');
+    expect(decide({ filename: '48-1 베트남 AWB ICN 24 NOV 2026 NENOVA.PDF' })).toBe('ok');
+    expect(decide({ filename: '010-1234-5678.pdf' })).toBe('no-signal');
+  });
+
   test('recognizes nested dirSignal with fullPath while blocking personal dirs', () => {
     expect(
       decide({
