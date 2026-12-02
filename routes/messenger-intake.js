@@ -7,7 +7,9 @@
  * 한 건의 모양은 kakao_messages 와 같은 칸 이름 + channel(어느 앱) · direction(받은 글/보낸 글) · collector(가져온 방법).
  *
  *   POST /api/messenger/import    운영 PC 수집기가 보냄. 인증 = 카톡 수신과 같은 수신 토큰(새 비밀값 없음).
- *        { channel: 'wechat'|'whatsapp', messages: [{ external_message_id, chatroom, sender, message, created_at, ... }] }
+ *        { channel: 'wechat'|'whatsapp'|'email', messages: [{ external_message_id, chatroom, sender, message, created_at, ... }] }
+ *        email(네이버웍스 업무 메일, 2026-12-02)만 subject(제목, 200자)와 meta(받는 사람·참조·메일함·첨부 목록, 16KB)를 더 받는다.
+ *        첨부 파일 자체는 DB에 넣지 않는다(이름·크기·해시만 meta 에).
  *        중복 제거 = (channel, external_message_id) 유일. 같은 묶음을 다시 보내도 건수가 늘지 않는다.
  *        응답 imported + skipped = total (수집기는 이 합이 맞을 때만 보낸 묶음을 지운다 — 카톡과 같은 약속).
  *   GET  /api/messenger/messages  관리자만(server.js 에서 잠금). 카톡 조회와 같은 모양 + channel.
@@ -18,11 +20,15 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const CHANNELS = ['wechat', 'whatsapp'];
+const CHANNELS = ['wechat', 'whatsapp', 'email'];
 const TYPES = ['text', 'image', 'file', 'audio', 'video', 'system', 'other'];
 const COLLECTORS = ['export-file', 'local-db', 'linked-device', 'ui-read', 'official-api', 'manual'];
 const MAX_BATCH = 500;
 const MAX_TEXT = 8000;
+const MAX_SUBJECT = 200;
+const MAX_META_BYTES = 16 * 1024;
+// email meta 에 남길 수 있는 칸. 그 밖의 칸은 버린다(본문·원문 헤더 전체가 meta 로 새지 않게).
+const EMAIL_META_KEYS = ['to', 'cc', 'mailbox', 'mailId', 'thread_key', 'attachments'];
 
 const IMPORT_TOKEN_SHA256 = process.env.MESSENGER_IMPORT_TOKEN_SHA256
   || process.env.KAKAO_IMPORT_TOKEN_SHA256
@@ -41,6 +47,20 @@ function maskSender(v) {
   return s;
 }
 
+// email 의 meta: 허용한 칸만 남기고, 직렬화 크기가 한도를 넘으면 그 글을 받지 않는다(잘라 저장하면 받는 사람이 빠진 채 남는다).
+function normalizeMeta(value) {
+  if (value == null) return { meta: null };
+  if (typeof value !== 'object' || Array.isArray(value)) return { error: 'bad-meta' };
+  const picked = {};
+  for (const key of EMAIL_META_KEYS) {
+    if (value[key] !== undefined) picked[key] = value[key];
+  }
+  if (!Object.keys(picked).length) return { meta: null };
+  const json = JSON.stringify(picked);
+  if (Buffer.byteLength(json, 'utf8') > MAX_META_BYTES) return { error: 'meta-too-large' };
+  return { meta: json };
+}
+
 function normalize(msg, channel) {
   if (!msg || typeof msg !== 'object') return { error: 'not-object' };
   const externalId = clean(msg.external_message_id || msg.id, 200);
@@ -54,6 +74,14 @@ function normalize(msg, channel) {
   const type = TYPES.includes(msg.type) ? msg.type : 'text';
   const direction = msg.direction === 'in' || msg.direction === 'out' ? msg.direction : null;
   const collector = COLLECTORS.includes(msg.collector) ? msg.collector : 'manual';
+  let subject = null;
+  let meta = null;
+  if (channel === 'email') {
+    subject = clean(msg.subject, MAX_SUBJECT) || null;
+    const m = normalizeMeta(msg.meta);
+    if (m.error) return { error: m.error };
+    meta = m.meta;
+  }
   return {
     row: [
       channel,
@@ -68,6 +96,8 @@ function normalize(msg, channel) {
       collector,
       new Date(msg.created_at).toISOString(),
       Boolean(msg.timestamp_approximate),
+      subject,
+      meta,
     ],
   };
 }
@@ -116,6 +146,9 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
     await db.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_messenger_messages_channel_ext ON messenger_messages(channel, external_message_id)');
     await db.query('CREATE INDEX IF NOT EXISTS idx_messenger_messages_created_at ON messenger_messages(created_at)');
     await db.query('CREATE INDEX IF NOT EXISTS idx_messenger_messages_room ON messenger_messages(channel, chatroom)');
+    // email 칸(2026-12-02). 기본값 없는 칸 추가라 표를 다시 쓰지 않는다. chat_id 인덱스는 migrations/0023 이 CONCURRENTLY 로 만든다.
+    await db.query('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS subject TEXT');
+    await db.query('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS meta JSONB');
     ready = true;
   }
 
@@ -140,8 +173,8 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
         try {
           const result = await db.query(
             `INSERT INTO messenger_messages
-               (channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type, attachment_name, collector, created_at, timestamp_approximate)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               (channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type, attachment_name, collector, created_at, timestamp_approximate, subject, meta)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
              ON CONFLICT (channel, external_message_id) DO NOTHING
              RETURNING id`,
             n.row
@@ -168,7 +201,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
       await ensureTables(db);
 
-      const { channel, chatroom, startDate, endDate, limit, offset } = req.query;
+      const { channel, chatroom, chat_id: chatId, startDate, endDate, limit, offset } = req.query;
       const conditions = [];
       const params = [];
       if (channel !== undefined) {
@@ -176,6 +209,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
         params.push(channel); conditions.push(`channel = $${params.length}`);
       }
       if (chatroom) { params.push(String(chatroom)); conditions.push(`chatroom = $${params.length}`); }
+      if (chatId) { params.push(String(chatId)); conditions.push(`chat_id = $${params.length}`); }
       for (const [value, op] of [[startDate, '>='], [endDate, '<=']]) {
         if (value === undefined) continue;
         if (Number.isNaN(Date.parse(String(value)))) return res.status(400).json({ error: 'bad date' });
@@ -188,7 +222,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       const count = await db.query(`SELECT COUNT(*) AS total FROM messenger_messages ${where}`, params);
       const data = await db.query(
         `SELECT id, channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type,
-                attachment_name, collector AS source, created_at, timestamp_approximate
+                attachment_name, collector AS source, created_at, timestamp_approximate, subject, meta
          FROM messenger_messages ${where}
          ORDER BY created_at DESC, id DESC
          LIMIT ${queryLimit} OFFSET ${queryOffset}`,
@@ -243,3 +277,4 @@ module.exports = createMessengerIntakeRouter;
 module.exports.normalize = normalize;
 module.exports.maskSender = maskSender;
 module.exports.CHANNELS = CHANNELS;
+module.exports.normalizeMeta = normalizeMeta;

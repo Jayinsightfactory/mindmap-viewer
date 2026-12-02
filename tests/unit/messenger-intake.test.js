@@ -156,4 +156,108 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ ok: true, total: 0, limit: 1000, messages: [] });
   });
+
+  // ── email 채널(네이버웍스 업무 메일, 2026-12-02) ──
+  const mail = (over = {}) => good({
+    external_message_id: 'naverworks:practice@nenova.example:1001',
+    chat_id: 'farm.example',
+    chatroom: '메일:연습 농장',
+    sender: 'sales@farm.example',
+    direction: 'in',
+    message: '연습 제목\n\n연습 본문',
+    type: 'text',
+    collector: 'official-api',
+    subject: '연습 제목',
+    meta: { to: ['practice@nenova.example'], cc: [], mailbox: 'practice@nenova.example', mailId: 1001, thread_key: 't-1' },
+    ...over,
+  });
+
+  test('email is an accepted channel and stores subject and meta', async () => {
+    const response = await call(server, { token: 'test-token', body: { channel: 'email', messages: [mail()] } });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ channel: 'email', imported: 1, skipped: 0, total: 1 });
+    const [sql, row] = inserts()[0];
+    expect(sql).toContain('subject, meta');
+    expect(sql).toContain('$14::jsonb');
+    expect(row).toHaveLength(14);
+    expect(row[0]).toBe('email');
+    expect(row[2]).toBe('farm.example');
+    expect(row[4]).toBe('sales@farm.example');
+    expect(row[9]).toBe('official-api');
+    expect(row[12]).toBe('연습 제목');
+    expect(JSON.parse(row[13])).toEqual({ to: ['practice@nenova.example'], cc: [], mailbox: 'practice@nenova.example', mailId: 1001, thread_key: 't-1' });
+  });
+
+  test('email meta keeps only allowed keys and the subject is capped at 200 chars', async () => {
+    await call(server, { token: 'test-token', body: { channel: 'email', messages: [mail({
+      subject: 'S'.repeat(300),
+      meta: { to: ['a@farm.example'], raw_headers: 'x', body_html: '<p>x</p>' },
+    })] } });
+    const row = inserts()[0][1];
+    expect(row[12]).toHaveLength(200);
+    expect(JSON.parse(row[13])).toEqual({ to: ['a@farm.example'] });
+  });
+
+  test('email rows with oversized or malformed meta are rejected with a reason', async () => {
+    const response = await call(server, { token: 'test-token', body: { channel: 'email', messages: [
+      mail({ external_message_id: 'big', meta: { attachments: [{ name: 'x'.repeat(17 * 1024) }] } }),
+      mail({ external_message_id: 'arr', meta: ['not', 'an', 'object'] }),
+      mail({ external_message_id: 'none', meta: undefined, subject: undefined }),
+    ] } });
+    expect(response.body).toMatchObject({ imported: 1, skipped: 2, total: 3 });
+    expect(response.body.rejected).toEqual({ 'meta-too-large': 1, 'bad-meta': 1 });
+    const row = inserts()[0][1];
+    expect(row[12]).toBeNull();
+    expect(row[13]).toBeNull();
+  });
+
+  test('subject and meta are ignored on chat channels', async () => {
+    await call(server, { token: 'test-token', body: { channel: 'whatsapp', messages: [good({ subject: 'x', meta: { to: ['a'] } })] } });
+    const row = inserts()[0][1];
+    expect(row[12]).toBeNull();
+    expect(row[13]).toBeNull();
+  });
+
+  test('resending the same mail does not add a row', async () => {
+    const id = 'naverworks:practice@nenova.example:7';
+    await call(server, { token: 'test-token', body: { channel: 'email', messages: [mail({ external_message_id: id })] } });
+    const again = await call(server, { token: 'test-token', body: { channel: 'email', messages: [mail({ external_message_id: id })] } });
+    expect(again.body).toMatchObject({ imported: 0, skipped: 1 });
+  });
+
+  test('the read endpoint accepts channel=email with a chat_id filter and returns subject and meta', async () => {
+    const ok = await call(server, { method: 'GET', path: '/api/messenger/messages?channel=email&chat_id=farm.example' });
+    expect(ok.status).toBe(200);
+    const select = db.query.mock.calls.find(([sql]) => sql.includes('FROM messenger_messages') && sql.includes('ORDER BY created_at DESC'));
+    expect(select[0]).toContain('subject, meta');
+    expect(select[0]).toContain('chat_id = $2');
+    expect(select[1]).toEqual(['email', 'farm.example']);
+  });
+
+  test('table setup adds the email columns idempotently', async () => {
+    await call(server, { method: 'GET', path: '/api/messenger/rooms' });
+    const sqls = db.query.mock.calls.map(([sql]) => sql);
+    expect(sqls).toContain('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS subject TEXT');
+    expect(sqls).toContain('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS meta JSONB');
+  });
+});
+
+describe('migration 0023 (messenger email channel)', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const dir = path.join(__dirname, '..', '..', 'migrations');
+
+  test('adds columns without defaults and builds the chat index concurrently', () => {
+    const sql = fs.readFileSync(path.join(dir, '0023_messenger_email_channel.sql'), 'utf8');
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS subject TEXT;');
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS meta JSONB;');
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_messenger_messages_chat');
+    expect(sql).not.toMatch(/DEFAULT/);
+  });
+
+  test('down migration drops only the index, never the columns', () => {
+    const sql = fs.readFileSync(path.join(dir, '0023_messenger_email_channel.down.sql'), 'utf8');
+    expect(sql).toContain('DROP INDEX CONCURRENTLY IF EXISTS idx_messenger_messages_chat');
+    expect(sql).not.toMatch(/DROP COLUMN\s+(IF EXISTS\s+)?(subject|meta)/);
+  });
 });
