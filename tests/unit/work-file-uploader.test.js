@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,6 +10,9 @@ const {
   getWatchRoots,
   isBackfillDone,
   BACKFILL_VERSION,
+  MAX_BYTES,
+  hashFileStream,
+  uploadTimeoutMs,
 } = require('../../src/work-file-uploader');
 const { inventory } = require('../../src/work-drive-inventory');
 
@@ -114,6 +118,42 @@ describe('work-file-uploader PC capture gaps', () => {
       expect(isBackfillDone(mark)).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('removes 25MB limit and streams hashes and timeouts for >25MB files', async () => {
+    expect(MAX_BYTES).toBe(Infinity);
+    expect(BACKFILL_VERSION).toBe(3);
+    expect(uploadTimeoutMs(1024)).toBe(120000);
+    expect(uploadTimeoutMs(26 * 1024 * 1024)).toBe(120000);
+    expect(uploadTimeoutMs(500 * 1024 * 1024)).toBe(600000);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-big-'));
+    try {
+      const bigFile = path.join(tmpRoot, '48-1 뉴질랜드 발주 가능 품목.xlsx');
+      const chunk = Buffer.alloc(1024 * 1024, 9);
+      const expected = crypto.createHash('sha256');
+      const fd = fs.openSync(bigFile, 'w');
+      try {
+        for (let i = 0; i < 26; i++) {
+          fs.writeSync(fd, chunk);
+          expected.update(chunk);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      const actualSha = await hashFileStream(bigFile);
+      expect(actualSha).toBe(expected.digest('hex'));
+
+      const pages = [];
+      await inventory(async page => { pages.push(page); }, [tmpRoot]);
+      expect(pages[0].rows).toHaveLength(1);
+      expect(pages[0].rows[0][0]).toBe(actualSha);
+      expect(pages[0].rows[0][2]).toBe(26 * 1024 * 1024);
+      expect(pages.at(-1)).toEqual({ done: true, files: 1, unreadable: 0, pages: 1 });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

@@ -1197,7 +1197,7 @@ app.get('/api/daemon/nenova-ingest-config', async (req, res) => {
       userId = rows[0].user_id; userName = rows[0].name || '';
     }
   } catch (e) { return res.status(500).json({ enabled: false, reason: e.message }); }
-  res.json({ enabled: true, url, token, userId, userName, maxMB: 25, pollMin: 10 });
+  res.json({ enabled: true, url, token, userId, userName, maxMB: 0, pollMin: 10 });
 });
 
 // [2026-11-30 보안] 이 주소에는 자격 검사가 없어, 주소를 아는 누구나 서비스 계정 개인키(credentialsJson)를

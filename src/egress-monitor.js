@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const { hashFileStream, openFileBlob, uploadTimeoutMs } = require('./work-file-uploader');
 
 const EXT_OK = /\.(xlsx|xlsm|xls|csv|pdf|docx|doc|hwp|pptx|ppt|txt|zip)$/i;
 const MAX_HASH_BYTES = 200 * 1024 * 1024;
@@ -156,7 +157,7 @@ function onWindow({ app = '', title = '', typedText = '' } = {}) {
 // 나갔는지 명확해야 하고 파일을 볼 수 있어야 함). 여기서 원본 경로를 찾아 sha·path를 붙이고, 파일을 드라이브에 '유출 스냅샷'으로 올린다.
 //   경로 탐색: ① 열린 Office 문서(Excel/Word/PowerPoint — 실행 중일 때만 GetActiveObject, New-Object 금지) ② Desktop/Documents/Downloads/클라우드 루트 깊이 3
 const SNAP_EXT = /\.(xlsx|xlsm|xls|csv|pdf|docx|doc|hwp|pptx)$/i;
-const SNAP_MAX = 25 * 1024 * 1024;
+const SNAP_MAX = Infinity;
 const SNAP_SENT = path.join(os.homedir(), '.orbit', 'egress-snap-sent.json');
 const _pathCache = new Map();  // 문서명(lower) → { fp, at }
 let _snapSent = null;
@@ -194,18 +195,18 @@ async function resolveSourceFile(evt) {
 async function snapshot(fp, evt, cfg) {
   if (!SNAP_EXT.test(fp)) return { snapshot: false, why: 'ext' };
   let st; try { st = fs.statSync(fp); } catch { return { snapshot: false, why: 'stat' }; }
-  if (st.size > SNAP_MAX || st.size < 16) return { snapshot: false, why: 'size' };
-  let buf; try { buf = fs.readFileSync(fp); } catch { return { snapshot: false, why: 'locked' }; }
-  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  if ((Number.isFinite(SNAP_MAX) && st.size > SNAP_MAX) || st.size < 16) return { snapshot: false, why: 'size' };
+  let sha; try { sha = await hashFileStream(fp); } catch { return { snapshot: false, why: 'locked' }; }
   const base = { sha, size: st.size, path: fp.slice(0, 400) };
   if (loadSnapSent().has(sha)) return { ...base, snapshot: true, why: 'already' };
+  let fileBlob; try { fileBlob = await openFileBlob(fp); } catch { return { snapshot: false, why: 'locked' }; }
   const form = new FormData();
-  form.append('file', new Blob([buf]), path.basename(fp)); form.append('filename', path.basename(fp));
+  form.append('file', fileBlob, path.basename(fp)); form.append('filename', path.basename(fp));
   form.append('orbitUserId', cfg.userId || ''); form.append('userName', cfg.userName || ''); form.append('hostname', os.hostname());
   form.append('dir', path.basename(path.dirname(fp))); form.append('mtime', new Date(st.mtimeMs).toISOString()); form.append('eventType', 'egress');
   form.append('egressSnapshot', '1'); form.append('egressKind', evt.kind); form.append('egressDedupKey', evt.dedupKey || '');
   try {
-    const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(60000) });
+    const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(uploadTimeoutMs(st.size)) });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.success) { loadSnapSent().add(sha); saveSnapSent(); _stats.snapshots++; return { ...base, snapshot: true, why: j.duplicate ? 'dup' : 'uploaded' }; }
     return { ...base, snapshot: false, why: 'http ' + r.status + ' ' + (j.error || '') };

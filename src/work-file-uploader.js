@@ -27,7 +27,7 @@ const APPROVED_BUSINESS_TOOLS = new Set([
   'nenova_app.zip',
   'import_team_checklist_diario_2.html',
 ]);
-const MIN_BYTES = 1024, MAX_BYTES = 25 * 1024 * 1024;
+const MIN_BYTES = 1024, MAX_BYTES = Infinity;
 // 차수 표기: 기존 '38-2'/'3802'/'38차' 에 더해 '38주차'/'38W'/'제38차'/'2026-38-2'(연-주차-서브) 를 인정.
 const CYCLE_RE = /(?:^|[^\d])\d{2}\s*[-_]\s*0?\d(?!\d)|(?:^|[^\dA-Za-z])\d{2}0?\d(?=차|_|\s|\.)|(?:^|[^\d])\d{2}\s*차(?!수)|(?:^|[^\d])\d{1,2}\s*주\s*차|(?:^|[^\dA-Za-z])\d{2}\s*[Ww](?![A-Za-z])|제\s*\d{1,3}\s*차|(?:^|[^\d])20\d{2}\s*[-_]\s*\d{1,2}\s*[-_]\s*\d/; // 영문 뒤 숫자(무작위 ID 'G547')는 차수 아님
 // 업무 신호(한/영/스페인어). 스페인어 거래처(가브리엘 등) 파일명 대응: factura/cotización/remesa/remision/guia/pedido/envio…
@@ -57,7 +57,7 @@ function _sample(reason, name) {
 const _retry = new Map();     // fullPath → { tries, evt } — 잠긴 파일·네트워크 실패는 5분 뒤 최대 3회 재시도
 const RETRY_MS = 5 * 60 * 1000, RETRY_MAX = 3;
 const BACKFILL_MARK = path.join(os.homedir(), '.orbit', 'drive-backfill-done.json'); // 기존 파일 일괄 업로드 1회 완료 표식
-const BACKFILL_VERSION = 2;
+const BACKFILL_VERSION = 3;
 
 function _realPathKey(dir) {
   try { return fs.realpathSync(dir).toLowerCase(); }
@@ -234,20 +234,41 @@ async function drainRetries() {
     retryDrainActive = false;
   }
 }
+function hashFileStream(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function openFileBlob(filePath) {
+  if (typeof fs.openAsBlob === 'function') {
+    return fs.openAsBlob(filePath);
+  }
+  return fs.promises.readFile(filePath).then(buf => new Blob([buf]));
+}
+
+function uploadTimeoutMs(sizeBytes) {
+  return Math.min(10 * 60 * 1000, Math.max(120000, Math.ceil(Number(sizeBytes || 0) / (512 * 1024)) * 1000 + 60000));
+}
+
 async function _upload(evt, tries = 0) {
   const cfg = await _config(); if (!cfg || !cfg.enabled) return;
 
   let st; try { st = fs.statSync(evt.fullPath); } catch { return; } // 삭제/이동됨
   if (!st.isFile()) return;
   if (st.size < MIN_BYTES) { if (tries === 0) { _stats.skippedTooSmall++; _sample('too-small', evt.filename); } return; }
-  if (st.size > MAX_BYTES) { if (tries === 0) { _stats.skippedTooBig++; _sample('too-big', evt.filename); } return; } // 서버 FILE_MAX 25MB 동일 — 유지
-  let buf; try { buf = fs.readFileSync(evt.fullPath); } catch { return _queueRetry(evt, tries, 'locked'); } // 엑셀이 잠근 중 → 5분 뒤 재시도
-  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  if (Number.isFinite(MAX_BYTES) && st.size > MAX_BYTES) { if (tries === 0) { _stats.skippedTooBig++; _sample('too-big', evt.filename); } return; }
+  let sha; try { sha = await hashFileStream(evt.fullPath); } catch { return _queueRetry(evt, tries, 'locked'); } // 엑셀이 잠근 중 → 5분 뒤 재시도
   if (_seenSha.has(sha)) { _stats.skippedDup++; return true; }
+  let fileBlob; try { fileBlob = await openFileBlob(evt.fullPath); } catch { return _queueRetry(evt, tries, 'locked'); }
 
   let confirmed = false;
   const form = new FormData();
-  form.append('file', new Blob([buf]), evt.filename);
+  form.append('file', fileBlob, evt.filename);
   form.append('filename', evt.filename);
   form.append('orbitUserId', cfg.userId || '');
   form.append('userName', cfg.userName || '');
@@ -256,7 +277,7 @@ async function _upload(evt, tries = 0) {
   form.append('mtime', new Date(st.mtimeMs).toISOString());
   form.append('eventType', evt.eventType);
   try {
-    const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(60000) });
+    const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(uploadTimeoutMs(st.size)) });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.success) {
       _seenSha.set(sha, Date.now()); _stats.uploaded++; _sample('uploaded', evt.filename);
@@ -300,7 +321,7 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
       if (e.isDirectory()) { walk(full, d + 1); continue; }
       if (!e.isFile() || decide({ filename: e.name, fullPath: full }) !== 'ok') continue;
       let st; try { st = fs.statSync(full); } catch { continue; }
-      if (st.size < MIN_BYTES || st.size > MAX_BYTES || st.mtimeMs < cut) continue;
+      if (st.size < MIN_BYTES || (Number.isFinite(MAX_BYTES) && st.size > MAX_BYTES) || st.mtimeMs < cut) continue;
       found.push({ full, name: e.name, mtime: st.mtimeMs });
     }
   };
@@ -321,4 +342,4 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
   return { ok: confirmed === list.length, candidates: found.length, attempted: n, confirmed, stats: s };
 }
 
-module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config, getWatchRoots, isBackfillDone, BACKFILL_VERSION };
+module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config, getWatchRoots, isBackfillDone, BACKFILL_VERSION, MAX_BYTES, hashFileStream, openFileBlob, uploadTimeoutMs };
