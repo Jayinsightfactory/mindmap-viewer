@@ -4,11 +4,11 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { decide } = require('./work-file-uploader');
+const { decide, getWatchRoots } = require('./work-file-uploader');
 
 // Inventory uses the same file gates as the uploader. Only hashes and extensions
 // leave the device. A separate end record distinguishes partial runs.
-async function inventory(report, roots = ['Desktop', 'Documents', 'Downloads'].map(name => path.join(os.homedir(), name))) {
+async function inventory(report, roots = getWatchRoots().map(r => (typeof r === 'string' ? r : r.root))) {
   const summary = { files: 0, unreadable: 0, pages: 0 };
   let rows = [];
   async function flush() {
@@ -25,7 +25,7 @@ async function inventory(report, roots = ['Desktop', 'Documents', 'Downloads'].m
       if (entry.isSymbolicLink() || entry.name.startsWith('.') || entry.name.startsWith('~$') || /^(node_modules|AppData)$/i.test(entry.name)) continue;
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) { await walk(file, level + 1); continue; }
-      if (!entry.isFile() || decide({ filename: entry.name }) !== 'ok') continue;
+      if (!entry.isFile() || decide({ filename: entry.name, fullPath: file }) !== 'ok') continue;
       let row;
       try {
         const st = await fs.stat(file);

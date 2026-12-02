@@ -1,0 +1,119 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  decide,
+  getWatchRoots,
+  isBackfillDone,
+  BACKFILL_VERSION,
+} = require('../../src/work-file-uploader');
+const { inventory } = require('../../src/work-drive-inventory');
+
+describe('work-file-uploader PC capture gaps', () => {
+  test('captures 2026-12-02 blocked business samples as ok', () => {
+    expect(decide({ filename: '2026년 9월 수입수량 (9월).xlsx' })).toBe('ok');
+    expect(decide({ filename: '2026년 10월 수입수량 (10월).xlsx' })).toBe('ok');
+    expect(decide({ filename: '호텔 잔량.txt' })).toBe('ok');
+    expect(decide({ filename: 'Snenova26120212560.pdf' })).toBe('ok');
+    expect(decide({ filename: 'cataLOGO.xlsx' })).toBe('ok');
+  });
+
+  test('captures Vietnam AWB, Royal Base, COO, PI, Payment while guarding phone numbers', () => {
+    expect(decide({ filename: 'Payment 19 Nov ROYALBASE.pdf' })).toBe('ok');
+    expect(decide({ filename: 'RB-261123-006 (ICN).xls' })).toBe('ok');
+    expect(decide({ filename: '738-06004810.pdf' })).toBe('ok');
+    expect(decide({ filename: '081-6376-8316.pdf' })).toBe('ok');
+    expect(decide({ filename: '41177NENOVA_COO.pdf' })).toBe('ok');
+    expect(decide({ filename: '(PI) 20261123.pdf' })).toBe('ok');
+    expect(decide({ filename: '48-1 베트남 AWB ICN 24 NOV 2026 NENOVA.PDF' })).toBe('ok');
+    expect(decide({ filename: '010-1234-5678.pdf' })).toBe('no-signal');
+  });
+
+  test('recognizes nested dirSignal with fullPath while blocking personal dirs', () => {
+    expect(
+      decide({
+        filename: '정리본.xlsx',
+        fullPath: 'C:\\Users\\test\\Desktop\\48차 발주\\정리본.xlsx',
+      })
+    ).toBe('ok');
+    expect(
+      decide({
+        filename: '정리본.xlsx',
+        fullPath: 'C:\\Users\\test\\Desktop\\개인\\정리본.xlsx',
+      })
+    ).toBe('no-signal');
+  });
+
+  test('preserves PERSONAL_RE privacy guard and JUNK_RE filtering', () => {
+    expect(decide({ filename: '이력서.pdf' })).toBe('personal');
+    expect(decide({ filename: '급여명세서.xlsx' })).toBe('personal');
+    expect(decide({ filename: 'KakaoTalk_20261202.jpg' })).toBe('ext');
+    expect(decide({ filename: 'KakaoTalk_20261202.pdf' })).toBe('personal');
+    expect(decide({ filename: 'FL68KFM75D8G547.xlsx' })).toBe('junk');
+    expect(decide({ filename: 'untitled.xlsx' })).toBe('junk');
+    expect(decide({ filename: '제목 없음.xlsx' })).toBe('junk');
+  });
+
+  test('getWatchRoots discovers and deduplicates OneDrive redirected Known Folders', () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-roots-'));
+    try {
+      fs.mkdirSync(path.join(tmpHome, 'Desktop'));
+      fs.mkdirSync(path.join(tmpHome, 'OneDrive', '바탕 화면'), { recursive: true });
+      fs.mkdirSync(path.join(tmpHome, 'OneDrive - Nenova', '문서'), { recursive: true });
+      fs.mkdirSync(path.join(tmpHome, 'OneDrive - Nenova', '기타'), { recursive: true });
+
+      const roots = getWatchRoots(tmpHome, {
+        OneDrive: path.join(tmpHome, 'OneDrive'),
+        OneDriveCommercial: path.join(tmpHome, 'OneDrive'),
+      });
+      const paths = roots.map(r => r.root);
+
+      expect(paths).toContain(path.join(tmpHome, 'Desktop'));
+      expect(paths).toContain(path.join(tmpHome, 'OneDrive', '바탕 화면'));
+      expect(paths).toContain(path.join(tmpHome, 'OneDrive - Nenova', '문서'));
+      expect(paths).not.toContain(path.join(tmpHome, 'OneDrive - Nenova', '기타'));
+
+      const desktopEntry = roots.find(r => r.root === path.join(tmpHome, 'Desktop'));
+      const oneDriveDesktop = roots.find(r => r.root === path.join(tmpHome, 'OneDrive', '바탕 화면'));
+      expect(desktopEntry.isBaseLocal).toBe(true);
+      expect(oneDriveDesktop.isBaseLocal).toBe(false);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('work-drive-inventory captures nested file whose signal is only in parent folder', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-inv-'));
+    try {
+      const folder = path.join(tmpRoot, '48차 발주');
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, '정리본.xlsx'), Buffer.alloc(1500, 7));
+
+      const pages = [];
+      await inventory(async page => { pages.push(page); }, [tmpRoot]);
+      expect(pages[0].rows).toHaveLength(1);
+      expect(pages.at(-1)).toEqual({ done: true, files: 1, unreadable: 0, pages: 1 });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('isBackfillDone enforces BACKFILL_VERSION', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-mark-'));
+    try {
+      const mark = path.join(tmpDir, 'drive-backfill-done.json');
+      expect(isBackfillDone(mark)).toBe(false);
+
+      fs.writeFileSync(mark, JSON.stringify({ ok: true }));
+      expect(isBackfillDone(mark)).toBe(false);
+
+      fs.writeFileSync(mark, JSON.stringify({ ok: true, version: BACKFILL_VERSION }));
+      expect(isBackfillDone(mark)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -2649,3 +2649,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: 반영 뒤 사장님 PC 작업자 환경변수 VISION_SEQ_USERS=MN1D726A373D679F9A(김지니) 넣고 재시작 → 하루 뒤 적중률·분석 장수 비교. 분석량이 늘어 대기열이 길어질 수 있음
 4. 검증: 새 시험 4개 + dedup 시험 통과, 전체 단위 시험 469 중 2 실패(private-ready-and-backup-guard — 본편에서도 같은지 확인 중), node --check 통과
 5. 주의/잠금: server.js CRLF 유지 / 연결 목표: g01 / 학습 반영: 없음
+
+## 2026-12-02 업무 드라이브 PC 수집 누락 원인(경로·키워드·백필·인벤토리) 일괄 수정
+- 요약: `src/work-file-uploader.js`의 `init()`/`runBackfill()` 및 `src/work-drive-inventory.js`에서 `decide()`에 `fullPath`가 빠져 상위 폴더 업무 신호(`dirSignal`)가 무효화되던 버그를 수정하고, `getWatchRoots()`로 Windows OneDrive 리다이렉션 폴더(`Desktop`/`바탕 화면`/`Documents`/`문서`)를 감시·백필 루트에 추가했다. 아울러 `WORK_RE`에 실측 누락 업무 키워드(`수입수량`, `잔량`, `snenova`, `catalog` 등)와 베트남 AWB/Royal Base/숫자형 AWB(`738-`/`081-`, `010-` 휴대폰 번호 제외)/`COO`/`PI`/`Payment`를 보강하고 `BACKFILL_VERSION=2` 마커 버전 관리 및 `runBackfill` `ok` 기준(`list.length`)을 바로잡았다. 연결 목표: `g07`.
+- 검색어: work-file-uploader work-drive-inventory getWatchRoots dirSignal fullPath BACKFILL_VERSION OneDrive 리다이렉션 수입수량 잔량 Snenova cataLOGO 업무드라이브 베트남 AWB RoyalBase COO PI Payment
+1. 작업 위치: `mindmap-viewer` / `fix/workdrive-pc-capture-gaps` / `C:\Users\USER\mv-agy-workdrive-capture` / Draft PR 생성
+2. 완료된 것: `src/work-file-uploader.js`, `src/work-drive-inventory.js`, `tests/work-file-uploader.check.js`, `tests/work-drive-inventory.check.js`, `tests/unit/work-file-uploader.test.js` 수정·추가
+3. 남은 일: 사장님 승인 후 PR 머지 및 자동 배포(직원 PC Orbit 데몬 자동 갱신 + v2 1회 재백필), 중지/미확인 PC(정재훈·조현욱) 상태 점검
+4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 6/6 PASS, `npm test` 49/49 suites (498/498 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 업로드 재실행 및 `nenovaweb.com` 적재 확인
+5. 주의/잠금: `src/work-drive-onedrive.js`(PR #102) 및 `PERSONAL_RE` 개인정보 보호 규칙은 건드리지 않음. 승인 전 머지·원격 명령 금지
