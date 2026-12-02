@@ -52,7 +52,8 @@ const SAVE_STEP = /^(저장|확정|확정취소|신규|수정|삭제|적용|등�
 // 불량/검역 등록: exe 가 Estimate 음수행만 INSERT — Estimate 에는 작성자 컬럼이 없고 EstimateDtm 은 업무일자라 대조 불가(웹 원장 이력 WebSalesDefectDeductionHistory 는 웹 경유분만).
 // 내보내기 완료: 이카운트 업로드용 견적서 엑셀 다운 후 파일 저장 대화상자(11/24 16:14~16:17 김도준 4건 no_change 오인).
 // 업체별 품목 단가관리: CustomerProdCost(거래처×품목 단가)는 작성자·시각 컬럼이 없어 대조 원천에 흔적이 없다(11/12 17:27 김도준 수정 1건 no_change 오인).
-const NO_LOG_SCREEN = /^(엑셀 저장|내보내기 완료|품목관리|신규 제품 등록|불량\/검역 등록|업체별 품목 단가관리)$/;
+// 거래처 관리·신규 거래처 등록·재고관리·변경 내역 조회: 거래처·재고 기준정보와 조회 화면이라 원천에 작성자·시각 이력이 없다(11/30 18:07~18:13 김도준 화면 전환 7초 간격 4건 no_change 오인). 흔적이 잡히는 건은 rows 가 비지 않아 그대로 matched.
+const NO_LOG_SCREEN = /^(엑셀 저장|내보내기 완료|품목관리|신규 제품 등록|불량\/검역 등록|업체별 품목 단가관리|거래처 관리|신규 거래처 등록|재고관리|변경 내역 조회)$/;
 const isNoLogScreen = (screen) => NO_LOG_SCREEN.test(String(screen || '').trim());
 // 인쇄·견적서 출력 화면: 출력은 데이터를 바꾸지 않는다(앞 단계 저장이 원천에 잡히면 그대로 matched). 못 찾았을 때만 헛수고(no_change)가 아니라 not_covered 로 분류.
 // 입고 원장삭제: 전산 대조 원천(WarehouseMaster 생성 시각만 기록)에 삭제 흔적이 없다 → 'no_change'(헛수고 오인)가 아니라 'not_covered'.
