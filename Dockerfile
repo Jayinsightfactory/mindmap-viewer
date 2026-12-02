@@ -9,4 +9,4 @@ COPY . .
 
 EXPOSE 4747
 
-CMD ["node", "--max-old-space-size=768", "--expose-gc", "server.js"]
+CMD ["node", "--max-old-space-size=1536", "--expose-gc", "server.js"]
