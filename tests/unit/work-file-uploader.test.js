@@ -13,6 +13,12 @@ const {
   MAX_BYTES,
   hashFileStream,
   uploadTimeoutMs,
+  computeBackoffMs,
+  loadSeenSha,
+  saveSeenSha,
+  RETRY_MAX,
+  RETRY_BATCH_MAX,
+  RETRY_QUEUE_MAX,
 } = require('../../src/work-file-uploader');
 const { inventory } = require('../../src/work-drive-inventory');
 
@@ -154,6 +160,41 @@ describe('work-file-uploader PC capture gaps', () => {
       expect(pages.at(-1)).toEqual({ done: true, files: 1, unreadable: 0, pages: 1 });
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('computes exponential backoff with Retry-After cap and enforces retry bounds', () => {
+    expect(BACKFILL_VERSION).toBe(3);
+    expect(RETRY_MAX).toBe(8);
+    expect(RETRY_BATCH_MAX).toBe(10);
+    expect(RETRY_QUEUE_MAX).toBe(150);
+
+    expect(computeBackoffMs(1)).toBe(30000);
+    expect(computeBackoffMs(2)).toBe(60000);
+    expect(computeBackoffMs(3)).toBe(120000);
+    expect(computeBackoffMs(5)).toBe(300000);
+    expect(computeBackoffMs(1, 90)).toBe(90000);
+    expect(computeBackoffMs(1, 600)).toBe(300000);
+  });
+
+  test('persists SHA cache on disk and prunes entries older than 30 days', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sha-'));
+    try {
+      const shaFile = path.join(tmpDir, 'drive-seen-sha.json');
+      const now = Date.now();
+      const mapA = new Map([
+        ['recent-sha', now - 1000],
+        ['expired-sha', now - 31 * 86400e3],
+      ]);
+      expect(saveSeenSha(shaFile, mapA)).toBe(true);
+
+      const mapB = new Map();
+      const loaded = loadSeenSha(shaFile, mapB);
+      expect(loaded).toBe(1);
+      expect(mapB.has('recent-sha')).toBe(true);
+      expect(mapB.has('expired-sha')).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

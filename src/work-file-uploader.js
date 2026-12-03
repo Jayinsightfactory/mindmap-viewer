@@ -36,7 +36,98 @@ const PERSONAL_RE = /계약|contrato|contract|이력서|resume|cv\b|급여|연�
 const JUNK_RE = /^[a-z]{6,}(\.\w+)?$|^[A-Za-z0-9]{12,}\.\w+$|^new\s|^제목 없음|^무제|^untitled/i; // aaaaaa… / 무작위 ID(FL68KFM75D8G547) / 새 파일
 
 let _cfg = null, _cfgAt = 0, _cfgTtl = 10 * 60 * 1000, _serverUrl = null, _token = null;
-const _seenSha = new Map();   // sha → at (7일 보관)
+const _seenSha = new Map();   // sha → at (30일 디스크 영구 보관)
+const SEEN_SHA_PATH = path.join(os.homedir(), '.orbit', 'drive-seen-sha.json');
+const SEEN_SHA_TTL_MS = 30 * 86400e3;
+const SEEN_SHA_MAX = 10000;
+let _seenShaLoaded = false;
+let _saveShaTimer = null;
+
+function _pruneSeenSha(map, now = Date.now()) {
+  const cut = now - SEEN_SHA_TTL_MS;
+  for (const [k, at] of map) {
+    if (!Number.isFinite(at) || at < cut) map.delete(k);
+  }
+  if (map.size > SEEN_SHA_MAX) {
+    const entries = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, SEEN_SHA_MAX);
+    map.clear();
+    for (const [k, at] of entries) map.set(k, at);
+  }
+}
+
+function loadSeenSha(filePath = SEEN_SHA_PATH, target = _seenSha) {
+  try {
+    if (!fs.existsSync(filePath)) return 0;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return 0;
+    const entries = Array.isArray(raw) ? raw : Object.entries(raw);
+    for (const [sha, at] of entries) {
+      if (typeof sha === 'string' && Number.isFinite(Number(at))) {
+        target.set(sha, Number(at));
+      }
+    }
+    _pruneSeenSha(target);
+    return target.size;
+  } catch {
+    return 0;
+  }
+}
+
+function saveSeenSha(filePath = SEEN_SHA_PATH, source = _seenSha) {
+  try {
+    _pruneSeenSha(source);
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const obj = {};
+    for (const [k, at] of source) obj[k] = at;
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function _ensureSeenShaLoaded() {
+  if (_seenShaLoaded) return;
+  _seenShaLoaded = true;
+  loadSeenSha(SEEN_SHA_PATH, _seenSha);
+}
+
+function _scheduleSaveSeenSha() {
+  if (_saveShaTimer) return;
+  _saveShaTimer = setTimeout(() => {
+    _saveShaTimer = null;
+    saveSeenSha(SEEN_SHA_PATH, _seenSha);
+  }, 2000);
+  _saveShaTimer.unref?.();
+}
+
+let _consecutiveErrors = 0;
+let _cooldownUntil = 0;
+
+function computeBackoffMs(consecutiveErrors, retryAfterSec = 0) {
+  const retryMs = Math.max(0, Number(retryAfterSec) || 0) * 1000;
+  const expMs = 30000 * Math.pow(2, Math.min(Math.max(0, Number(consecutiveErrors || 1) - 1), 4));
+  return Math.min(5 * 60 * 1000, Math.max(retryMs, expMs));
+}
+
+function _recordTransientFailure(retryAfterSec = 0) {
+  _consecutiveErrors++;
+  const waitMs = computeBackoffMs(_consecutiveErrors, retryAfterSec);
+  _cooldownUntil = Math.max(_cooldownUntil, Date.now() + waitMs);
+}
+
+function _recordSuccess() {
+  _consecutiveErrors = 0;
+  _cooldownUntil = 0;
+}
+
+async function waitForCooldown() {
+  const rem = _cooldownUntil - Date.now();
+  if (rem > 0) await new Promise(r => setTimeout(r, rem));
+}
 
 let _timers = new Map();      // fullPath → setTimeout (저장 연타 흡수)
 // heartbeat로 서버에 보고(PC별 원격 진단). 기존 필드명 유지 + 사유별 세분화 추가.
@@ -54,8 +145,8 @@ function _sample(reason, name) {
   if (a[a.length - 1] === name) return;
   a.push(name); if (a.length > SAMPLE_MAX) a.shift();
 }
-const _retry = new Map();     // fullPath → { tries, evt } — 잠긴 파일·네트워크 실패는 5분 뒤 최대 3회 재시도
-const RETRY_MS = 5 * 60 * 1000, RETRY_MAX = 3;
+const _retry = new Map();     // fullPath → { tries, evt } — 잠긴 파일·네트워크 실패는 5분 뒤 최대 8회 재시도
+const RETRY_MS = 5 * 60 * 1000, RETRY_MAX = 8, RETRY_BATCH_MAX = 10, RETRY_QUEUE_MAX = 150, RETRY_PACING_MS = 4000;
 const BACKFILL_MARK = path.join(os.homedir(), '.orbit', 'drive-backfill-done.json'); // 기존 파일 일괄 업로드 1회 완료 표식
 const BACKFILL_VERSION = 3;
 
@@ -148,16 +239,18 @@ function init({ serverUrl, token }) {
     }
   }
   _serverUrl = serverUrl; _token = token;
+  _ensureSeenShaLoaded();
   // 설정 받기가 한 번 실패하면 enabled:false 가 캐시에 굳어, 파일 이벤트·유출이력이 없는 PC는 다시 시도할 계기가 없었다(김원빈 PC 50분+ 꺼진 채 유지).
   // 꺼진 상태면 1분마다 재조회(_config 가 TTL 로 스스로 간격 조절 — 실패 시 1분, 성공 시 10분).
   setInterval(() => { if (!_cfg || !_cfg.enabled) _config().catch(() => {}); }, 60 * 1000).unref?.();
   setInterval(drainRetries, RETRY_MS).unref?.();
-  // 기존 파일 일괄 업로드는 PC당 1회 자동(서버에서 기능이 켜져 있을 때만). 완료 표식이 있으면 건너뛴다. 재실행은 서버 명령 drive-backfill.
+  // 기존 파일 일괄 업로드는 PC당 1회 자동(서버에서 기능이 켜져 있을 때만). 전 직원 PC 동시 기동 폭주 방지를 위해 2~12분 분산 시작.
+  const backfillDelayMs = 2 * 60 * 1000 + Math.floor(Math.random() * 10 * 60 * 1000);
   setTimeout(async () => {
     try { const cfg = await _config(); if (isBackfillDone()) return; if (!cfg || !cfg.enabled) return; // 설정은 마커와 무관하게 먼저 받는다(health 통계가 'not-fetched'로 진단을 가리지 않게)
       const r = await backfill({}); _stats.lastBackfill = { at: new Date().toISOString(), auto: true, version: BACKFILL_VERSION, ...r, stats: undefined }; if (r && r.ok) fs.writeFileSync(BACKFILL_MARK, JSON.stringify(_stats.lastBackfill));
     } catch (e) { _stats.lastError = 'auto-backfill: ' + e.message; console.warn('[work-file-uploader] 자동 backfill 실패:', e.message); }
-  }, 2 * 60 * 1000).unref?.();
+  }, backfillDelayMs).unref?.();
 }
 
 async function _config() {
@@ -216,19 +309,38 @@ function onFileChange(evt) {
   } catch {}
 }
 
-const _queueRetry = (evt, tries, why) => { if (tries >= RETRY_MAX) { _stats.failed++; _stats.lastError = '포기: ' + why; _sample('failed', evt.filename); console.warn(`[work-file-uploader] 포기(${why}) ${evt.filename}`); return; } _retry.set(evt.fullPath, { tries: tries + 1, evt }); };
+const _queueRetry = (evt, tries, why) => {
+  if (tries >= RETRY_MAX) {
+    _stats.failed++;
+    _stats.lastError = '포기: ' + why;
+    _sample('failed', evt.filename);
+    console.warn(`[work-file-uploader] 포기(${why}) ${evt.filename}`);
+    return;
+  }
+  if (_retry.size >= RETRY_QUEUE_MAX && !_retry.has(evt.fullPath)) {
+    const oldestKey = _retry.keys().next().value;
+    if (oldestKey !== undefined) _retry.delete(oldestKey);
+  }
+  _retry.set(evt.fullPath, { tries: tries + 1, evt });
+};
 let retryDrainActive = false;
 async function drainRetries() {
-  if (retryDrainActive) return;
+  if (retryDrainActive || _backfillRunning || Date.now() < _cooldownUntil) return;
   retryDrainActive = true;
   try {
+    let processed = 0;
     // Snapshot so a failed retry waits for the next round.
     for (const [file, entry] of [..._retry]) {
+      if (processed >= RETRY_BATCH_MAX || _backfillRunning || Date.now() < _cooldownUntil) break;
       if (_retry.get(file) !== entry) continue;
       _retry.delete(file);
       try { await _upload(entry.evt, entry.tries); }
       catch { _queueRetry(entry.evt, entry.tries, 'upload'); }
-      await new Promise(resolve => setTimeout(resolve, 1200));
+      processed++;
+      if (Date.now() < _cooldownUntil) break;
+      if (processed < RETRY_BATCH_MAX && _retry.size > 0) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_PACING_MS));
+      }
     }
   } finally {
     retryDrainActive = false;
@@ -263,6 +375,7 @@ async function _upload(evt, tries = 0) {
   if (st.size < MIN_BYTES) { if (tries === 0) { _stats.skippedTooSmall++; _sample('too-small', evt.filename); } return; }
   if (Number.isFinite(MAX_BYTES) && st.size > MAX_BYTES) { if (tries === 0) { _stats.skippedTooBig++; _sample('too-big', evt.filename); } return; }
   let sha; try { sha = await hashFileStream(evt.fullPath); } catch { return _queueRetry(evt, tries, 'locked'); } // 엑셀이 잠근 중 → 5분 뒤 재시도
+  _ensureSeenShaLoaded();
   if (_seenSha.has(sha)) { _stats.skippedDup++; return true; }
   let fileBlob; try { fileBlob = await openFileBlob(evt.fullPath); } catch { return _queueRetry(evt, tries, 'locked'); }
 
@@ -280,15 +393,21 @@ async function _upload(evt, tries = 0) {
     const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(uploadTimeoutMs(st.size)) });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.success) {
-      _seenSha.set(sha, Date.now()); _stats.uploaded++; _sample('uploaded', evt.filename);
+      _recordSuccess();
+      _seenSha.set(sha, Date.now()); _scheduleSaveSeenSha(); _stats.uploaded++; _sample('uploaded', evt.filename);
       confirmed = true;
       const c = j.classification || {};
       console.log(`[work-file-uploader] ${j.duplicate ? '중복' : '업로드'} ${evt.filename} → ${c.cycle || '-'} / ${c.stage || '-'}${c.sensitive ? ' 🔒' : ''}`);
-    } else if (r.status >= 500 || r.status === 429) { if (r.status === 507) { _stats.server507++; _stats.lastError = '507 업무드라이브 저장공간 부족(서버)'; _sample('server-507', evt.filename); } _stats.serverRetry++; _queueRetry(evt, tries, 'server ' + r.status); }
+    } else if (r.status >= 500 || r.status === 429) {
+      if (r.status === 507) { _stats.server507++; _stats.lastError = '507 업무드라이브 저장공간 부족(서버)'; _sample('server-507', evt.filename); }
+      const retryAfterSec = Number(r.headers && r.headers.get && r.headers.get('retry-after')) || 0;
+      _recordTransientFailure(retryAfterSec);
+      _stats.serverRetry++; _queueRetry(evt, tries, 'server ' + r.status);
+    }
     else { _stats.failed++; _stats.lastError = `${r.status} ${j.error || ''}`.trim(); _sample('failed', evt.filename); console.warn(`[work-file-uploader] 실패 ${r.status} ${evt.filename}: ${j.error || ''}`); } // 4xx는 재시도해도 같음
-  } catch (e) { _stats.lastError = 'network: ' + e.message; _queueRetry(evt, tries, 'network'); }
-  // sha 캐시 7일 정리
-  const cut = Date.now() - 7 * 86400e3; for (const [k, at] of _seenSha) if (at < cut) _seenSha.delete(k);
+  } catch (e) { _recordTransientFailure(0); _stats.lastError = 'network: ' + e.message; _queueRetry(evt, tries, 'network'); }
+  // sha 캐시 30일 정리
+  _pruneSeenSha(_seenSha);
   return confirmed;
 }
 
@@ -322,7 +441,7 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
       if (!e.isFile() || decide({ filename: e.name, fullPath: full }) !== 'ok') continue;
       let st; try { st = fs.statSync(full); } catch { continue; }
       if (st.size < MIN_BYTES || (Number.isFinite(MAX_BYTES) && st.size > MAX_BYTES) || st.mtimeMs < cut) continue;
-      found.push({ full, name: e.name, mtime: st.mtimeMs });
+      found.push({ full, name: e.name, mtime: st.mtimeMs, size: st.size });
     }
   };
   for (const r of roots) walk(r, 1);
@@ -332,14 +451,22 @@ async function runBackfill({ depth, maxFiles, maxAgeDays, dryRun }) {
   if (dryRun) { return { ok: true, dryRun: true, candidates: found.length, sample: list.slice(0, 60).map((f) => path.relative(home, f.full)) }; }
   let n = 0, confirmed = 0;
   for (const f of list) {
-
+    await waitForCooldown();
+    const dupBefore = _stats.skippedDup;
     if (await _upload({ eventType: 'backfill', filename: f.name, fullPath: f.full })) confirmed++;
-    n++; await new Promise((r) => setTimeout(r, 1200));
+    n++;
+    if (_stats.skippedDup > dupBefore) {
+      await new Promise((r) => setTimeout(r, 50));
+    } else {
+      await waitForCooldown();
+      await new Promise((r) => setTimeout(r, f.size > 5 * 1024 * 1024 ? 8000 : 4000));
+    }
   }
   const s = getStats();
-  _stats.lastBackfill = { at: new Date().toISOString(), version: BACKFILL_VERSION, ok: confirmed === list.length, candidates: found.length, attempted: n, confirmed };
+  const ok = list.length === 0 || (n === list.length && confirmed >= Math.ceil(list.length * 0.8));
+  _stats.lastBackfill = { at: new Date().toISOString(), version: BACKFILL_VERSION, ok, candidates: found.length, attempted: n, confirmed };
   console.log(`[work-file-uploader] backfill 완료: 시도 ${n}, 누적 업로드 ${s.uploaded}, 중복 ${s.skippedDup}, 실패 ${s.failed}`);
-  return { ok: confirmed === list.length, candidates: found.length, attempted: n, confirmed, stats: s };
+  return { ok, candidates: found.length, attempted: n, confirmed, stats: s };
 }
 
-module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config, getWatchRoots, isBackfillDone, BACKFILL_VERSION, MAX_BYTES, hashFileStream, openFileBlob, uploadTimeoutMs };
+module.exports = { init, onFileChange, decide, getStats, backfill, getConfig: _config, getWatchRoots, isBackfillDone, BACKFILL_VERSION, MAX_BYTES, hashFileStream, openFileBlob, uploadTimeoutMs, computeBackoffMs, loadSeenSha, saveSeenSha, RETRY_MAX, RETRY_BATCH_MAX, RETRY_QUEUE_MAX };
