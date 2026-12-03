@@ -20,7 +20,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const CHANNELS = ['wechat', 'whatsapp', 'email'];
+const CHANNELS = ['wechat', 'whatsapp', 'email', 'line'];
 const TYPES = ['text', 'image', 'file', 'audio', 'video', 'system', 'other'];
 const COLLECTORS = ['export-file', 'local-db', 'linked-device', 'ui-read', 'official-api', 'manual'];
 const MAX_BATCH = 500;
@@ -71,6 +71,10 @@ function normalize(msg, channel) {
   if (!chatroom) return { error: 'no-room' };
   if (!text && !attachment) return { error: 'empty' };
   if (!isIso(msg.created_at)) return { error: 'bad-time' };
+  if (channel === 'line' && (!msg.chat_id || msg.message !== text || msg.chatroom !== chatroom
+      || msg.external_message_id !== externalId || String(msg.sender || '').length > 120)) {
+    return { error: 'line-lossy-or-incomplete' };
+  }
   const type = TYPES.includes(msg.type) ? msg.type : 'text';
   const direction = msg.direction === 'in' || msg.direction === 'out' ? msg.direction : null;
   const collector = COLLECTORS.includes(msg.collector) ? msg.collector : 'manual';
@@ -201,7 +205,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
       await ensureTables(db);
 
-      const { channel, chatroom, chat_id: chatId, startDate, endDate, limit, offset } = req.query;
+      const { channel, chatroom, chat_id: chatId, externalMessageId, startDate, endDate, limit, offset } = req.query;
       const conditions = [];
       const params = [];
       if (channel !== undefined) {
@@ -210,6 +214,10 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       }
       if (chatroom) { params.push(String(chatroom)); conditions.push(`chatroom = $${params.length}`); }
       if (chatId) { params.push(String(chatId)); conditions.push(`chat_id = $${params.length}`); }
+      if (externalMessageId !== undefined) {
+        if (!channel || typeof externalMessageId !== 'string' || !externalMessageId || externalMessageId.length > 200) return res.status(400).json({ error: 'exact lookup requires channel and externalMessageId' });
+        params.push(externalMessageId); conditions.push(`external_message_id = $${params.length}`);
+      }
       for (const [value, op] of [[startDate, '>='], [endDate, '<=']]) {
         if (value === undefined) continue;
         if (Number.isNaN(Date.parse(String(value)))) return res.status(400).json({ error: 'bad date' });
