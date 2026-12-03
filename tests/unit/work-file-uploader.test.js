@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -13,6 +14,15 @@ const {
   MAX_BYTES,
   hashFileStream,
   uploadTimeoutMs,
+  computeBackoffMs,
+  computeBackfillPacingMs,
+  precheckShas,
+  getStats,
+  loadSeenSha,
+  saveSeenSha,
+  RETRY_MAX,
+  RETRY_BATCH_MAX,
+  RETRY_QUEUE_MAX,
 } = require('../../src/work-file-uploader');
 const { inventory } = require('../../src/work-drive-inventory');
 
@@ -155,5 +165,83 @@ describe('work-file-uploader PC capture gaps', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  test('computes exponential backoff with Retry-After cap and enforces retry bounds', () => {
+    expect(BACKFILL_VERSION).toBe(3);
+    expect(RETRY_MAX).toBe(8);
+    expect(RETRY_BATCH_MAX).toBe(10);
+    expect(RETRY_QUEUE_MAX).toBe(150);
+
+    expect(computeBackoffMs(1)).toBe(30000);
+    expect(computeBackoffMs(2)).toBe(60000);
+    expect(computeBackoffMs(3)).toBe(120000);
+    expect(computeBackoffMs(5)).toBe(300000);
+    expect(computeBackoffMs(1, 90)).toBe(90000);
+    expect(computeBackoffMs(1, 600)).toBe(300000);
+  });
+
+  test('persists SHA cache on disk and prunes entries older than 30 days', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sha-'));
+    try {
+      const shaFile = path.join(tmpDir, 'drive-seen-sha.json');
+      const now = Date.now();
+      const mapA = new Map([
+        ['recent-sha', now - 1000],
+        ['expired-sha', now - 31 * 86400e3],
+      ]);
+      expect(saveSeenSha(shaFile, mapA)).toBe(true);
+
+      const mapB = new Map();
+      const loaded = loadSeenSha(shaFile, mapB);
+      expect(loaded).toBe(1);
+      expect(mapB.has('recent-sha')).toBe(true);
+      expect(mapB.has('expired-sha')).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('computes server-adaptive backfill pacing from ratePerSecond and file size', () => {
+    expect(computeBackfillPacingMs(0.5, 1024)).toBe(24000);
+    expect(computeBackfillPacingMs(0.5, 10 * 1024 * 1024)).toBe(28000);
+    expect(computeBackfillPacingMs(8, 1024)).toBe(4000);
+  });
+
+  test('precheckShas queries server batch endpoint and falls back cleanly on error', async () => {
+    let mode = 'ok';
+    const server = http.createServer((req, res) => {
+      res.setHeader('Connection', 'close');
+      if (mode === 'error') {
+        res.statusCode = 500;
+        res.end('fail');
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: true, existing: ['sha1'] }));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = server.address().port;
+      const cfg = { url: `http://127.0.0.1:${port}`, token: 'test-token' };
+      const hit = await precheckShas(cfg, ['sha1', 'sha2'], '/api/work/drive-ingest-check');
+      expect(hit.has('sha1')).toBe(true);
+      expect(hit.has('sha2')).toBe(false);
+
+      mode = 'error';
+      const fallback = await precheckShas(cfg, ['sha1'], '/api/work/drive-ingest-check');
+      expect(fallback.size).toBe(0);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  test('getStats exposes SHA cache and cooldown telemetry fields', () => {
+    const s = getStats();
+    expect(typeof s.seenShaCount).toBe('number');
+    expect(typeof s.cooldownSec).toBe('number');
+    expect(typeof s.shaPrecheckSkipped).toBe('number');
+    expect('serverRatePerSec' in s).toBe(true);
   });
 });
