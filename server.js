@@ -2164,7 +2164,7 @@ const captureTimingLearner = (() => {
 })();
 
 // POST /api/learning/capture-timing — 수동 분석 실행 (관리자)
-app.post('/api/learning/capture-timing', async (req, res) => {
+app.post('/api/learning/capture-timing', _adminGate.middleware, async (req, res) => {
   if (!captureTimingLearner) return res.status(503).json({ error: 'capture-timing-learner 미로드' });
   try {
     const pool = dbModule.getDb();
@@ -2968,7 +2968,7 @@ app.get('/api/daemon/check-hostname', async (req, res) => {
 
 // POST /api/daemon/force-update — 모든 데몬에 즉시 업데이트 명령 전송
 // admin secret 인증 — commands 큐(daemon-updater용) + hook 응답(구버전용) 동시 처리
-app.post('/api/daemon/force-update', async (req, res) => {
+app.post('/api/daemon/force-update', _adminGate.middleware, async (req, res) => {
   const { enabled } = req.body || {};
   // enabled가 명시적으로 전달되지 않으면 현재 상태 반환만
   if (typeof enabled !== 'undefined') {
@@ -3002,7 +3002,7 @@ app.post('/api/daemon/force-update', async (req, res) => {
 // POST /api/daemon/force-restart — 모든 데몬에 즉시 restart 명령 (idle wait 우회)
 // 'update' 명령은 idle-aware로 30분까지 대기하지만 'restart'는 즉시 process.exit → bat 재시작
 // 호스트별 consumedHosts Set으로 1회만 처리되도록 안전화
-app.post('/api/daemon/force-restart', async (req, res) => {
+app.post('/api/daemon/force-restart', _adminGate.middleware, async (req, res) => {
   if (!global._daemonCommands) global._daemonCommands = {};
   if (!global._daemonCommands['ALL']) global._daemonCommands['ALL'] = [];
   global._daemonCommands['ALL'].push({
@@ -3017,7 +3017,7 @@ app.post('/api/daemon/force-restart', async (req, res) => {
 
 // POST /api/daemon/clear-commands — ALL 큐 즉시 비우기 (안전 차단용)
 // 잘못된 명령이 등록되어 데몬이 무한 restart loop에 빠지는 경우 긴급 복구
-app.post('/api/daemon/clear-commands', async (req, res) => {
+app.post('/api/daemon/clear-commands', _adminGate.middleware, async (req, res) => {
   const before = (global._daemonCommands && global._daemonCommands['ALL'] || []).length;
   if (global._daemonCommands) {
     global._daemonCommands['ALL'] = [];
@@ -3647,10 +3647,11 @@ app.post('/api/admin/reassign-events', async (req, res) => {
 });
 
 // POST /api/daemon/command — 관리자가 데몬에 명령 전송 (인증 필수)
-app.post('/api/daemon/command', (req, res) => {
+app.post('/api/daemon/command', async (req, res) => {
   // ADMIN_SECRET body 파라미터로도 허용 (CLI 편의)
   const _secretOk = process.env.ADMIN_SECRET && (req.body || {}).secret === process.env.ADMIN_SECRET;
-  const { user, isAdmin: _adminOk } = resolveAdmin(req);
+  const { user, isAdmin: _adminSync } = resolveAdmin(req);
+  const _adminOk = _adminSync || await isAdminReqAsync(req); // PG 에만 있는 관리자 토큰도 인정(사장님 명령이 막히지 않게)
   if (!_secretOk && !_adminOk) {
     if (!user) return res.status(401).json({ error: 'unauthorized' });
     return res.status(403).json({ error: 'admin only' });
@@ -3742,7 +3743,8 @@ app.post('/api/daemon/governor/force', (req, res) => {
 // { hostname, userId } → 해당 PC의 .orbit-config.json에 token 업데이트 명령 전송
 app.post('/api/admin/push-token', async (req, res) => {
   const _rawTok = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  const { user, isAdmin: _adminOk } = resolveAdmin(req);
+  const { user, isAdmin: _adminSync } = resolveAdmin(req);
+  const _adminOk = _adminSync || await isAdminReqAsync(req); // PG 에만 있는 관리자 토큰도 인정
   const _secretOk = process.env.ADMIN_SECRET && (req.body || {}).secret === process.env.ADMIN_SECRET;
   const _masterOk = env.isMasterToken(_rawTok);
   if (!_secretOk && !_adminOk && !_masterOk) {
@@ -3803,7 +3805,7 @@ app.post('/api/admin/push-token', async (req, res) => {
 // body: { hostnames: ['PC1','PC2',...], command: 'powershell cmd', action: 'exec'|'restart' }
 app.post('/api/admin/push-exec', async (req, res) => {
   const _rawTok = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  const { isAdmin: _adminOk } = resolveAdmin(req);
+  const _adminOk = await isAdminReqAsync(req); // resolveAdmin 포함 + PG 에만 있는 관리자 토큰
   if (!env.isMasterToken(_rawTok) && !_adminOk) return res.status(403).json({ error: 'forbidden' });
 
   const { hostnames, command, action = 'exec' } = req.body || {};
@@ -8127,9 +8129,8 @@ app.get('/api/admin/maintenance-log', async (req, res) => {
 //         각 daemon-updater._checkCycle(60초 주기)이 받아서 pullAndRestart.
 //         STALE(24h+ 조용한) PC는 daemon이 죽어있어 무시 (수동 재설치 필요).
 // ═══════════════════════════════════════════════════════════════════════════
-app.post('/api/admin/force-update-all', async (req, res) => {
-  const master = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!master || !master.startsWith('orbit_')) return res.status(401).json({ error: 'master token required' });
+app.post('/api/admin/force-update-all', _adminGate.middleware, async (req, res) => {
+  // [2026-12-03 보안] 직원용 orbit_ 토큰도 통과하던 접두사 검사를 관리자 게이트(_adminGate)로 교체
   const maxAgeHours = parseInt(req.query.maxAgeHours || req.body?.maxAgeHours || '24', 10);
   const dryRun = req.query.dryRun === '1' || req.body?.dryRun === true;
   try {
@@ -8187,7 +8188,7 @@ app.post('/api/admin/force-update-all', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // force-update-all과 달리 시간 제한 없음 — 단 한번이라도 접속 이력 있는 PC 전체 대상.
 // 데몬이 꺼진 PC도 다음 부팅 시 AtLogOn → daemon 시작 → 60s 내 명령 소비 → 자동 재설치.
-app.post('/api/admin/force-reinstall-all', async (req, res) => {
+app.post('/api/admin/force-reinstall-all', _adminGate.middleware, async (req, res) => {
   // Phase 0: reinstall 영구 금지
   return res.status(410).json({
     error: 'reinstall permanently disabled',
@@ -9141,7 +9142,7 @@ app.post('/api/automation/generate', async (req, res) => {
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/automation/test', async (req, res) => {
+app.post('/api/automation/test', _adminGate.middleware, async (req, res) => {
   try {
     const { hostname, script, action = 'run-script' } = req.body;
     if (!hostname || !script) return res.status(400).json({ error: 'hostname, script 필요' });
@@ -9307,6 +9308,8 @@ try {
 } catch(e) { console.warn('[mount] context-engine:', e.message); }
 
 // ─── 데이터 인텔리전스 (데이터 파이프라인 품질 평가 + 자가발전 에이전트) ─────────
+// [2026-12-03 보안] evolve 는 권고를 capture-config 명령으로 PC 에 적용하므로 관리자만(다음 미들웨어로 이어짐)
+app.post('/api/data-intel/evolve', _adminGate.middleware);
 try {
   app.use('/api/data-intel', require('./routes/data-intelligence')({
     pool: dbModule.getDb(),

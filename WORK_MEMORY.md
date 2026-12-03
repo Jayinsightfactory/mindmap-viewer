@@ -2704,3 +2704,13 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: 합친 뒤 배포·PC 재접속 확인, 내일 09:00~09:10 출근 직후 drive-ingest 분당 건수·429·네노바웹 재시작 확인. 이상 시 Railway `DRIVE_BACKFILL_PAUSED=1`(켜기 전 지휘실 보고)
 4. 검증 상태: 업로더 시험 20/20(1,000개 빈 기억 첫 실행 업로드 분당 최대 3건·평균 2.5건, 재시작 뒤 0건, 사전조회로 본문 0건, 실시간 429 9회 뒤 전송), 전체 523 중 521 통과(private-ready-and-backup-guard 2건 본편 기존 실패). 미검증: 직원 PC 실동작
 5. 주의/잠금: 다음에 BACKFILL_VERSION 을 올리면 전 PC 백필이 다시 돈다 — 올릴 때는 반드시 이 간격·사전조회 경로 위에서. 연결 목표: g07 / 학습 반영: 없음
+
+## 2026-12-03 — 직원 PC 명령 보내는 경로 관리자 전용 잠금 (초안 PR)
+- 원인: 명령 큐에 넣는 경로 중 force-update·force-restart·clear-commands·automation/test(run-script)·capture-timing POST 는 검사 없음, force-update-all 은 직원용 orbit_ 토큰도 통과. PC 가 받아 가는 길(GET /api/daemon/commands)은 그대로 둠.
+- 수정: 위 경로에 _adminGate(관리자·관리자 토큰·마스터 토큰·PG 관리자 계정). 이미 관리자만 받던 daemon/command·push-token·push-exec 는 PG 에만 있는 관리자 열쇠도 통과하게 비동기 판정 추가(사장님 명령이 막히지 않게). data-intel/evolve 도 게이트.
+- 검색어: command-admin-only force-update-all force-restart clear-commands automation/test push-exec 관리자 전용 직원 PC 명령 isAdminReqAsync
+1. 작업 위치: mindmap-viewer / cld/command-admin-only / C:\Users\USER\mv-cld-command-admin-only / 초안 PR
+2. 완료된 것: server.js(명령 경로 8곳 게이트 + 3곳 비동기 관리자 판정), tests/unit/command-admin-only.test.js(16개)
+3. 남은 할 일: 사장님 쪽 보내는 열쇠 종류 확인(저장소·nenova-pm·hq tools 에 호출 스크립트 없음 → 임의 호출 열쇠 불명) 뒤 업무 시간 밖에 합치기
+4. 검증 상태: 신규 16/16, 전체 539 중 536 통과(기존 실패 3건 main 에서도 실패). 미검증: 실서버 동작, 사장님 실제 열쇠의 관리자 통과 여부
+5. 주의/잠금: server.js 의 명령 경로 라인. 합치지 않음. 연결 목표: g14 / 학습 반영: 없음
