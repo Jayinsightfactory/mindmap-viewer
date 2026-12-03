@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -14,6 +15,9 @@ const {
   hashFileStream,
   uploadTimeoutMs,
   computeBackoffMs,
+  computeBackfillPacingMs,
+  precheckShas,
+  getStats,
   loadSeenSha,
   saveSeenSha,
   RETRY_MAX,
@@ -196,5 +200,48 @@ describe('work-file-uploader PC capture gaps', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test('computes server-adaptive backfill pacing from ratePerSecond and file size', () => {
+    expect(computeBackfillPacingMs(0.5, 1024)).toBe(24000);
+    expect(computeBackfillPacingMs(0.5, 10 * 1024 * 1024)).toBe(28000);
+    expect(computeBackfillPacingMs(8, 1024)).toBe(4000);
+  });
+
+  test('precheckShas queries server batch endpoint and falls back cleanly on error', async () => {
+    let mode = 'ok';
+    const server = http.createServer((req, res) => {
+      res.setHeader('Connection', 'close');
+      if (mode === 'error') {
+        res.statusCode = 500;
+        res.end('fail');
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ success: true, existing: ['sha1'] }));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = server.address().port;
+      const cfg = { url: `http://127.0.0.1:${port}`, token: 'test-token' };
+      const hit = await precheckShas(cfg, ['sha1', 'sha2'], '/api/work/drive-ingest-check');
+      expect(hit.has('sha1')).toBe(true);
+      expect(hit.has('sha2')).toBe(false);
+
+      mode = 'error';
+      const fallback = await precheckShas(cfg, ['sha1'], '/api/work/drive-ingest-check');
+      expect(fallback.size).toBe(0);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  test('getStats exposes SHA cache and cooldown telemetry fields', () => {
+    const s = getStats();
+    expect(typeof s.seenShaCount).toBe('number');
+    expect(typeof s.cooldownSec).toBe('number');
+    expect(typeof s.shaPrecheckSkipped).toBe('number');
+    expect('serverRatePerSec' in s).toBe(true);
   });
 });

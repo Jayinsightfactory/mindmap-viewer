@@ -2676,3 +2676,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: CI 통과 확인 후 사장님 승인 받아 squash 머지·직원 PC 자동 반영 확인 및 `nenovaweb.com` 응답 속도·`429`/`timeout` 0건 복구 검증
 4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 10/10 PASS, `npm test` 49/49 suites (511/511 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 운영 직원 PC 배포 후 `429`/타임아웃 해소 및 >25MB 실파일 업로드 완료
 5. 주의/잠금: `BACKFILL_VERSION=3` 유지(4로 올리지 않음). `PERSONAL_RE` 무변경. 승인 전 머지 금지
+
+## 2026-12-03 업무 드라이브 서버 SHA 사전조회 연동·서버 속도 적응형 페이싱·텔레메트리 추가
+- 요약: `src/work-file-uploader.js`가 `OPTIONS /api/work/drive-ingest`로 서버 `uploadAdmission.ratePerSecond`와 `shaPrecheckPath`(`/api/work/drive-ingest-check`)를 읽어 ① 백필 전체 후보 및 1MB 이상 파일을 HTTP 업로드 전에 배치 SHA 사전조회해 서버에 이미 있는 파일 전송을 0건으로 줄이고 ② 백필 간격을 서버 허용 속도 연동(`computeBackfillPacingMs`, 0.5 req/s 기준 24~28초)으로 자동 조절하며 ③ `getStats()`에 `shaPrecheckSkipped`, `seenShaCount`, `cooldownSec`, `serverRatePerSec`를 노출하도록 했다. `BACKFILL_VERSION=3` 및 `MAX_BYTES=Infinity` 무제한 업로드 기능은 그대로 유지된다. 연결 목표: `g07`.
+- 검색어: work-file-uploader _fetchIngestPolicy computeBackfillPacingMs precheckShas shaPrecheckSkipped seenShaCount cooldownSec
+1. 작업 위치: `mindmap-viewer` / `feat/workdrive-sha-precheck-and-adaptive-pacing` / `C:\Users\USER\mv-agy-workdrive-shacheck` / PR 생성(서버 PR #2184 배포 후 머지)
+2. 완료된 것: `src/work-file-uploader.js`, `tests/unit/work-file-uploader.test.js`
+3. 남은 일: `nenova-erp-ui` PR #2184 `Deploy to Cafe24` 완료 후 본 PR 머지·worktree 정리
+4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 13/13 PASS, `npm test` 49/49 suites (514/514 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 배포 후 서버 `drive-ingest-check` 연동 실측
+5. 주의/잠금: `nenova-erp-ui` #2184 배포 전 머지 금지(실서버 미배포 시에도 `precheckShas`는 안전 폴백하지만 순서 준수). `BACKFILL_VERSION=3`·`MAX_BYTES=Infinity` 유지
