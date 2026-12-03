@@ -2727,7 +2727,7 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 원인: daemon-health 는 만든 날(2026-04-15, 6f2154c)부터 자격 검사가 없었음(뺀 이력 없음). 응답에 직원 이름·이메일·호스트명 포함. 같은 유형 9개 경로(pc-list·install-diag·raw-events·capture-health·all-users·workspace-add-member·setup-nenova·daemon-log·repair-pc-mapping)도 무검사였음.
 - 수정: daemon-health 는 무로그인에 이름·이메일·호스트명 없는 집계(summary·total, 30초 캐시)만, 관리자에게만 기존 상세. 나머지 9개는 _adminGate.middleware(401/403). 호출자 전수 확인: 헤더를 보내는 호출자만 있거나 호출자 없음.
 - 검색어: daemon-health admin-gate all-users pc-list 직원 이름 이메일 무로그인 노출 잠금 daemon-health-auth
-1. 작업 위치: mindmap-viewer / cld/daemon-health-auth / C:UsersUSERmv-cld-daemon-health-auth / 초안 PR
+1. 작업 위치: mindmap-viewer / cld/daemon-health-auth / C:\Users\USER\mv-cld-daemon-health-auth / 초안 PR
 2. 완료된 것: server.js(daemon-health 집계 분리 + 9개 경로 게이트), tests/unit/daemon-health-auth.test.js(13개)
 3. 남은 할 일: 사장님 승인 후 평일 08:30~18:20 밖에 합치기·배포 후 무인증 요청 401/집계 확인. 접두사(orbit_)만 보는 /api/admin 쓰기 경로 8개와 /api/admin/workspaces(orbit-os.html 이 토큰 안 보냄)·orbit-one.html 은 별도 수정 필요
 4. 검증 상태: 시험 신규 13/13, 전체 536개 중 533 통과(기존 실패 3건 main 에서도 실패). 운영 서버는 읽기 GET 2회(필드·건수만). 미검증: 수정 후 실서버 동작, 직원 PC 영향
