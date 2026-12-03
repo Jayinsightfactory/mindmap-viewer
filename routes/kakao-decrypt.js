@@ -45,6 +45,7 @@ function createKakaoDecryptRouter({
   salesReadTokenSha256 = process.env.NENOVA_SALES_READ_TOKEN_SHA256 || '',
   salesRoomId = process.env.NENOVA_SALES_ROOM_ID || '',
   authenticateAdmin = null,
+  onImported = null,
 }) {
   const router = express.Router();
   const _ensuredDbs = new WeakSet();
@@ -351,8 +352,12 @@ function createKakaoDecryptRouter({
               Boolean(msg.timestamp_approximate),
             ]
           );
-          if (result.rowCount > 0) imported++;
-          else skipped++;
+          if (result.rowCount > 0) {
+            imported++;
+            if (typeof onImported === 'function') {
+              try { onImported('kakao', { channel: 'kakao', chatroom: msg.chatroom || chatroom || 'unknown', message_id: externalMessageId, direction: null, message_type: msg.type || 'text', created_at: msg.created_at || null }); } catch { /* 버스 문제로 수신을 막지 않는다 */ }
+            }
+          } else skipped++;
         } catch (insertErr) {
           console.error('[KakaoDecrypt] import row error:', insertErr.message);
           skipped++;
