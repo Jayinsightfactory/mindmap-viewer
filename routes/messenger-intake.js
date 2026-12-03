@@ -106,7 +106,7 @@ function normalize(msg, channel) {
   };
 }
 
-function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_SHA256, adminOk = null }) {
+function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_SHA256, adminOk = null, onImported = null }) {
   const router = express.Router();
 
   // 관리자 판정은 server.js 가 넘겨 준 함수(_visionThumbAdminOk: 마스터·관리자 토큰만 0)를 쓴다. 접두사 검사가 아니다.
@@ -183,8 +183,12 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
              RETURNING id`,
             n.row
           );
-          if (result && result.rowCount > 0) imported++;
-          else skipped++;
+          if (result && result.rowCount > 0) {
+            imported++;
+            if (typeof onImported === 'function') {
+              try { onImported('messenger', { channel, chatroom: n.row[3], message_id: result.rows?.[0]?.id, direction: n.row[5], message_type: n.row[7], created_at: n.row[10] }); } catch { /* 버스 문제로 수신을 막지 않는다 */ }
+            }
+          } else skipped++;
         } catch (rowErr) {
           console.error('[MessengerIntake] import row error:', rowErr.message);
           skipped++;
