@@ -84,6 +84,7 @@ function createKakaoDecryptRouter({
   scheduleFeedCacheTtlMs = DEFAULT_SCHEDULE_FEED_CACHE_TTL_MS,
   scheduleFeedCacheMaxEntries = DEFAULT_SCHEDULE_FEED_CACHE_MAX_ENTRIES,
   now = Date.now,
+  onImported = null,
 }) {
   const router = express.Router();
   const _ensuredDbs = new WeakSet();
@@ -421,8 +422,10 @@ function createKakaoDecryptRouter({
             if (resolvedSource === 'nenovakakao') {
               invalidateScheduleRoomOnImport(resolvedChatroom, resolvedChatId);
             }
-          }
-          else skipped++;
+            if (typeof onImported === 'function') {
+              try { onImported('kakao', { channel: 'kakao', chatroom: msg.chatroom || chatroom || 'unknown', message_id: externalMessageId, direction: null, message_type: msg.type || 'text', created_at: msg.created_at || null }); } catch { /* 버스 문제로 수신을 막지 않는다 */ }
+            }
+          } else skipped++;
         } catch (insertErr) {
           console.error('[KakaoDecrypt] import row error:', insertErr.message);
           skipped++;

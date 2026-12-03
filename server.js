@@ -9223,10 +9223,11 @@ app.use('/api/mining', require('./routes/process-mining')({ getDb: dbModule.getD
 // [2026-09-29 보안] 카톡 원문 조회는 관리자 토큰만(워커는 owner 토큰 사용). /import 등 쓰기는 라우터 자체 토큰 검사 유지
 // [2026-11-28 보안] 채팅방 목록·통계도 같은 자료라 같은 자격으로 잠근다(방 이름·직원별 글 수가 그대로 드러났다).
 app.get(['/api/kakao/messages', '/api/kakao/chatrooms', '/api/kakao/stats'], _adminGate.middleware);
-app.use('/api/kakao', require('./routes/kakao-decrypt')({ getDb: dbModule.getDb }));
+const _intakePublisher = require('./src/intake-event').createIntakePublisher(eventBus);
+app.use('/api/kakao', require('./routes/kakao-decrypt')({ getDb: dbModule.getDb, onImported: _intakePublisher }));
 // 해외 메신저(위챗·왓츠앱) 대화방 글 수신 — 카톡 표와 따로 둔다(2026-11-23). 조회 2종은 관리자만, 수신은 수신 토큰.
 app.get(['/api/messenger/messages', '/api/messenger/rooms'], async (req, res, next) => { const code = await _visionThumbAdminOk(req); if (code) return res.status(code).json({ error: code === 401 ? 'unauthorized' : 'admin only' }); next(); });
-app.use('/api/messenger', require('./routes/messenger-intake')({ getDb: dbModule.getDb, adminOk: _visionThumbAdminOk }));
+app.use('/api/messenger', require('./routes/messenger-intake')({ getDb: dbModule.getDb, adminOk: _visionThumbAdminOk, onImported: _intakePublisher }));
 
 // ─── PAD 커넥터 (nenova ERP 자동화) ─────────────────────────────────────────
 app.use('/api/pad', require('./routes/pad-connector')({ getDb: dbModule.getDb }));
