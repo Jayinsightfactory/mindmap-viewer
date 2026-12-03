@@ -1494,7 +1494,7 @@ if (reportSheet && process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {
 }
 
 // GET /api/admin/pc-list — 이벤트 DB에 있는 모든 고유 PC 호스트명 목록
-app.get('/api/admin/pc-list', async (req, res) => {
+app.get('/api/admin/pc-list', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const { rows } = await pool.query(
@@ -1514,7 +1514,7 @@ app.get('/api/admin/pc-list', async (req, res) => {
 // GET /api/admin/install-diag — 설치 시점 환경진단(install.diag) 호스트별 최신 1건
 // [2026-06-18] "이 PC가 다른 PC와 뭐가 다른지"(백신/uiohook/자동시작) 원격 확인용.
 // ?hostname=X 주면 그 PC만. install.ps1이 설치 끝에 install.diag 이벤트를 보냄.
-app.get('/api/admin/install-diag', async (req, res) => {
+app.get('/api/admin/install-diag', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const host = req.query.hostname;
@@ -1539,7 +1539,7 @@ app.get('/api/admin/install-diag', async (req, res) => {
 
 // GET /api/admin/raw-events?type=X&hostname=Y&limit=N — 임의 타입 이벤트의 원본 data_json 조회
 // learning/logs가 고정스키마로 커스텀 필드를 버리는 문제 우회 (screen.diag/daemon.screendiag 등 진단용).
-app.get('/api/admin/raw-events', async (req, res) => {
+app.get('/api/admin/raw-events', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const type = req.query.type;
@@ -1567,7 +1567,7 @@ app.get('/api/admin/raw-events', async (req, res) => {
 // GET /api/admin/capture-health — PC별 화면캡처/Python 실태 요약
 //   신뢰성 있게 도착하는 daemon.screendiag(screen-selftest) 이벤트로 PC별 최신 상태를 판정.
 //   Python 자동설치 완료보고(detached PS)는 유실될 수 있어, "via pil" 캡처 도착 자체를 Python OK 신호로 씀.
-app.get('/api/admin/capture-health', async (req, res) => {
+app.get('/api/admin/capture-health', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const hours = Math.min(parseInt(req.query.hours) || 24, 168);
@@ -1779,7 +1779,7 @@ app.get('/api/admin/perf-issues', (req, res) => {
 });
 
 // GET /api/admin/all-users — 등록된 모든 사용자 목록 (관리자용)
-app.get('/api/admin/all-users', async (req, res) => {
+app.get('/api/admin/all-users', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const { rows } = await pool.query(
@@ -1816,7 +1816,7 @@ app.get('/api/admin/workspaces', async (req, res) => {
 });
 
 // POST /api/admin/workspace-add-member — 사용자를 워크스페이스에 직접 추가
-app.post('/api/admin/workspace-add-member', async (req, res) => {
+app.post('/api/admin/workspace-add-member', _adminGate.middleware, async (req, res) => {
   try {
     const { workspaceId, userId, role = 'member', teamName = '' } = req.body || {};
     if (!workspaceId || !userId) return res.status(400).json({ error: 'workspaceId, userId 필수' });
@@ -1833,7 +1833,7 @@ app.post('/api/admin/workspace-add-member', async (req, res) => {
 });
 
 // POST /api/admin/setup-nenova — nenova 워크스페이스 PG 재생성 (일회성)
-app.post('/api/admin/setup-nenova', async (req, res) => {
+app.post('/api/admin/setup-nenova', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const ownerId = 'MNH03H73690BB2CD82'; // jaeyong lim (dlaww584@gmail.com)
@@ -3129,8 +3129,13 @@ app.get('/api/daemon/verify-install', async (req, res) => {
 
 // GET /api/admin/daemon-health — 모든 등록된 데몬의 최신 heartbeat + 모듈별 상태
 // 각 사용자별 최근 daemon.heartbeat 1건씩 조회 → healthy/degraded/silent 자동 판정
+// [2026-12-03 보안] 직원 이름·이메일이 로그인 없이 나가던 것을 막음 — 관리자 자격이 있을 때만 PC별 상세(이름·이메일·호스트명 포함),
+// 그 밖에는 이름·이메일·호스트명이 없는 집계(summary·total)만 돌려준다(허브 KPI·원격 안전점검 스크립트가 쓰는 값). 집계는 30초 캐시.
+let _dhPublicCache = { ts: 0, body: null };
 app.get('/api/admin/daemon-health', async (req, res) => {
   try {
+    const _dhAdmin = (await _adminGate.check(req)) === 0;
+    if (!_dhAdmin && _dhPublicCache.body && Date.now() - _dhPublicCache.ts < 30000) return res.json(_dhPublicCache.body);
     const _pool = dbModule.getDb ? dbModule.getDb() : null;
     if (!_pool) return res.status(500).json({ error: 'db not available' });
     // DISTINCT ON (user_id) 각 사용자 최신 heartbeat 1건
@@ -3190,6 +3195,10 @@ app.get('/api/admin/daemon-health', async (req, res) => {
     for (const d of daemons) {
       if (summary[d.state] !== undefined) summary[d.state]++;
       else summary.unknown++;
+    }
+    if (!_dhAdmin) {
+      _dhPublicCache = { ts: Date.now(), body: { ok: true, summary, total: daemons.length, restricted: true } };
+      return res.json(_dhPublicCache.body);
     }
     res.json({ ok: true, summary, total: daemons.length, daemons, provisional, pcLinkCache: _pcLinkCache.getStats() });
   } catch (e) {
@@ -3501,7 +3510,7 @@ app.get('/api/install/verify', async (req, res) => {
 
 // GET /api/admin/daemon-log?hostname=xxx&type=daemon|install — 데몬 PC의 로그 직접 조회
 // 데몬이 시작 시마다 daemon.log.snapshot 이벤트로 보낸 최근 200줄을 반환
-app.get('/api/admin/daemon-log', async (req, res) => {
+app.get('/api/admin/daemon-log', _adminGate.middleware, async (req, res) => {
   try {
     const hostname = req.query.hostname || '';
     const logType = req.query.type || 'daemon';
@@ -3547,7 +3556,7 @@ app.get('/api/admin/daemon-log', async (req, res) => {
 // 1. orbit_pc_links upsert (register endpoint가 1순위로 조회)
 // 2. fixHistory=true이면 잘못 매핑된 events.user_id를 정정
 // (인증: 관리자만 사용 — 호출 시 즉시 비활성화 권장)
-app.post('/api/admin/repair-pc-mapping', async (req, res) => {
+app.post('/api/admin/repair-pc-mapping', _adminGate.middleware, async (req, res) => {
   try {
     const { hostname, userId, fixHistory } = req.body || {};
     if (!hostname || !userId) {
@@ -5813,7 +5822,7 @@ app.get('/api/admin/member-sessions', async (req, res) => {
 
 // ─── 전체 사용자 목록 (관리자 전용) ─────────────────────────────────────────
 // Railway PG + 로컬 SQLite 양쪽에서 실제 등록 유저 조회
-app.get('/api/admin/all-users', async (req, res) => {
+app.get('/api/admin/all-users', _adminGate.middleware, async (req, res) => {
   try {
     const { user, isAdmin: _adminOk } = resolveAdmin(req);
     if (!user && !_adminOk) return res.status(401).json({ error: 'unauthorized' });
