@@ -63,6 +63,25 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
 
   const inserts = () => db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO messenger_messages'));
 
+  test('LINE intake deduplicates and rejects lossy text instead of silently truncating', async () => {
+    const row=good({external_message_id:'line-export-test',chat_id:'line-business'});
+    const body={channel:'line',messages:[row]};
+    expect((await call(server,{token:'test-token',body})).body.imported).toBe(1);
+    expect((await call(server,{token:'test-token',body})).body.skipped).toBe(1);
+    const bad=await call(server,{token:'test-token',body:{channel:'line',messages:[{...row,message:'x'.repeat(8001)}]}});
+    expect(bad.body.rejected['line-lossy-or-incomplete']).toBe(1);
+  });
+
+  test('exact LINE lookup binds channel, room, and external ID parameters', async () => {
+    const r=await call(server,{method:'GET',path:'/api/messenger/messages?channel=line&chat_id=business&externalMessageId=line-export-test'});
+    expect(r.status).toBe(200);
+    const query=db.query.mock.calls.find(([sql])=>sql.includes('SELECT id, channel'));
+    expect(query[0]).toContain('external_message_id = $3');
+    expect(query[1]).toEqual(['line','business','line-export-test']);
+    const bad=await call(server,{method:'GET',path:'/api/messenger/messages?externalMessageId=x'});
+    expect(bad.status).toBe(400);
+  });
+
   test('rejects imports without the import token', async () => {
     const response = await call(server, { body: { channel: 'whatsapp', messages: [] } });
     expect(response.status).toBe(401);
