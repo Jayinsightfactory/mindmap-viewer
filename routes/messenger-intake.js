@@ -22,7 +22,7 @@ const crypto = require('crypto');
 
 const CHANNELS = ['wechat', 'whatsapp', 'email', 'line'];
 const TYPES = ['text', 'image', 'file', 'audio', 'video', 'system', 'other'];
-const COLLECTORS = ['export-file', 'local-db', 'linked-device', 'ui-read', 'official-api', 'manual'];
+const COLLECTORS = ['export-file', 'local-db', 'linked-device', 'ui-read', 'official-api', 'manual', 'android-notification'];
 const MAX_BATCH = 500;
 const MAX_TEXT = 8000;
 const MAX_SUBJECT = 200;
