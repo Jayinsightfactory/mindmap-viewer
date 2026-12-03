@@ -2667,3 +2667,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: `nenova-erp-ui` 서버·Nginx 무제한 PR 머지·배포 완료 확인 후, 사장님 승인 받아 본 PR 머지·배포(순서 엄수)
 4. 검증 상태: `node --check server.js` PASS, `tests/work-file-uploader.check.js` PASS, `tests/work-drive-inventory.check.js` PASS, `tests/unit/work-file-uploader.test.js` 8/8 PASS(26MB 스트리밍 해시·인벤토리 포함), `npm test` 49/49 suites (509/509 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 직원 PC 배포 후 >25MB 파일 업로드
 5. 주의/잠금: `nenova-erp-ui` 무제한 변경이 먼저 배포되기 전에는 본 PR 머지 금지(구 서버 Nginx 32m에서 413 재시도 유발). Node 18 `fs.openAsBlob` 미지원 폴백 유지
+
+## 2026-12-03 업무 드라이브 429·타임아웃 폭주 차단(영구 SHA 캐시·지수 백오프·재시도 상한)
+- 요약: 전 직원 PC 동시 `v3` 재수집·RAM 전용 `_seenSha`·1.2초 재시도 큐가 겹쳐 `nenovaweb.com`에 `429`(383건)·`timeout`(127건) 폭주를 일으키던 문제를 해결했다. `src/work-file-uploader.js`에 `~/.orbit/drive-seen-sha.json`(30일 TTL·최대 10,000건) 영구 디스크 캐시, `429`/`5xx`/타임아웃 시 30초→5분 지수 백오프(`computeBackoffMs` + `Retry-After`), `drainRetries()` 백필 동시 실행 차단·회당 최대 10건(4초 간격·큐 상한 150건·최대 8회), 백필 2~12분 분산 시작 및 4~8초 페이싱(로컬 SHA 중복 시 50ms), `ok` 기준 80% 완화로 무한 재백필 루프를 차단했다. 연결 목표: `g07`.
+- 검색어: work-file-uploader computeBackoffMs loadSeenSha saveSeenSha drive-seen-sha drainRetries 429 timeout 백오프 SHA캐시 재시도 폭주
+1. 작업 위치: `mindmap-viewer` / `fix/workdrive-backoff-and-sha-cache` / `C:\Users\USER\mv-agy-workdrive-backoff` / PR 생성(미머지)
+2. 완료된 것: `src/work-file-uploader.js`, `tests/unit/work-file-uploader.test.js` 수정
+3. 남은 일: CI 통과 확인 후 사장님 승인 받아 squash 머지·직원 PC 자동 반영 확인 및 `nenovaweb.com` 응답 속도·`429`/`timeout` 0건 복구 검증
+4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 10/10 PASS, `npm test` 49/49 suites (511/511 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 운영 직원 PC 배포 후 `429`/타임아웃 해소 및 >25MB 실파일 업로드 완료
+5. 주의/잠금: `BACKFILL_VERSION=3` 유지(4로 올리지 않음). `PERSONAL_RE` 무변경. 승인 전 머지 금지
