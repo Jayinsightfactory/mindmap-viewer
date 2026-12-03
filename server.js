@@ -58,6 +58,7 @@ const path         = require('path');
 const _eventValueJudge = require('./src/event-value-judge'); // /api/hook 저장 가치 판정(daemon.update 반복 컷)
 const { shared: _pcLinkCache, decideUserId: _decidePcUserId, splitProvisionalDaemons: _splitProvisionalDaemons, canAutoLink: _canAutoLink, planInlineThumbs: _planInlineThumbs, AUTO_LINK_GUARD_SQL: _AUTO_LINK_GUARD_SQL } = require('./src/pc-link-cache'); // [2026-11-23] hostname→번호 조회 캐시(PG 조회 실패 시 임시 번호 pc_ 누수 방지)
 const _daemonCmdQueue = require('./src/daemon-command-queue'); // [2026-10-21] 원격 명령 안전장치(만료·소비확인·중복억제·자동정리)
+const { markExpired: _markIntelExpired } = require('./src/kakao-intel-expiry'); // [2026-12-03] 차수(주차) 만료 판정 — 정규식 d→\d 오타 수정 + 단위 테스트
 // rate-limit: 인메모리 구현 (express-rate-limit v8 Railway 프록시 호환 문제 대체)
 const _rlStore = new Map();
 const _RL_MAX_ENTRIES = 5000; // 메모리 상한
@@ -1737,13 +1738,8 @@ app.get('/api/admin/kakao-intel', async (req, res) => {
       }
       return clusters.map(c => ({ rule: c.rule, count: c.count, variants: c.variants })).sort((a, b) => b.count - a.count);
     }
-    // [2026-11-02] 차수 지난 미해결 = 만료(사실상 종결) — 미해결 목록에서 분리. 차수 대번호≈ISO 주차, 2주 이상 지나면 만료
-    const _kst = new Date(Date.now() + 9 * 3600e3); const _jan4 = new Date(Date.UTC(_kst.getUTCFullYear(), 0, 4));
-    const _curWk = Math.ceil(((_kst - _jan4) / 864e5 + ((_jan4.getUTCDay() + 6) % 7) + 1) / 7);
-    for (const it of issueList) {
-      const m = /^(d{1,2})-/.exec(String(it.seq || '')); const wk = m ? +m[1] : null;
-      it.expired = !it.resolved && wk != null && (wk > _curWk + 10 || _curWk - wk >= 2);
-    }
+    // [2026-12-03] 차수 만료 판정은 src/kakao-intel-expiry.js 로 분리(정규식 d→\d 오타 수정, 단위 테스트)
+    _markIntelExpired(issueList);
     const issuesResolved = issueList.filter(i => i.resolved).length;
     const issuesExpired = issueList.filter(i => i.expired).length;
 
