@@ -30,6 +30,7 @@ require('dotenv').config();
 const logger = require('./src/logger');
 const env    = require('./config/environment');
 const memMgr = require('./services/memory-manager');
+const intelExpiry = require('./src/intel-round-expiry');
 
 // ─── 전역 미처리 Promise 거부 안전망 (Node.js v24+ 크래시 방지) ────────────────
 process.on('unhandledRejection', (reason, promise) => {
@@ -1740,11 +1741,9 @@ app.get('/api/admin/kakao-intel', async (req, res) => {
       return clusters.map(c => ({ rule: c.rule, count: c.count, variants: c.variants })).sort((a, b) => b.count - a.count);
     }
     // [2026-11-02] 차수 지난 미해결 = 만료(사실상 종결) — 미해결 목록에서 분리. 차수 대번호≈ISO 주차, 2주 이상 지나면 만료
-    const _kst = new Date(Date.now() + 9 * 3600e3); const _jan4 = new Date(Date.UTC(_kst.getUTCFullYear(), 0, 4));
-    const _curWk = Math.ceil(((_kst - _jan4) / 864e5 + ((_jan4.getUTCDay() + 6) % 7) + 1) / 7);
+    const _curWk = intelExpiry.isoWeekKst(Date.now());
     for (const it of issueList) {
-      const m = /^(d{1,2})-/.exec(String(it.seq || '')); const wk = m ? +m[1] : null;
-      it.expired = !it.resolved && wk != null && (wk > _curWk + 10 || _curWk - wk >= 2);
+      it.expired = !it.resolved && intelExpiry.isExpiredRound(it.seq, _curWk);
     }
     const issuesResolved = issueList.filter(i => i.resolved).length;
     const issuesExpired = issueList.filter(i => i.expired).length;
