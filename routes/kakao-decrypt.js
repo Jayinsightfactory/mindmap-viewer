@@ -38,6 +38,40 @@ async function readNenovaFeedRevision(db, roomId, room, from, to) {
     .digest('hex');
 }
 const KAKAO_IMPORT_TOKEN_SHA256 = process.env.KAKAO_IMPORT_TOKEN_SHA256 || '996dbe719828cdc0d926df282b256d5d8e7d7734a489384907493532a1e93b17';
+const IMPORT_SCHEDULE_ROOMS = ['스케줄방', '빌번호방', '네노바&선율방'];
+const DEFAULT_SCHEDULE_ROOM_CACHE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_SCHEDULE_ROOM_CACHE_MAX_ENTRIES = 128;
+const SCHEDULE_ROOM_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
+const DEFAULT_SCHEDULE_FEED_CACHE_TTL_MS = 20 * 1000;
+const DEFAULT_SCHEDULE_FEED_CACHE_MAX_ENTRIES = 64;
+
+function readBoundedCache(cache, key, nowMs) {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (nowMs >= entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.value;
+}
+
+function writeBoundedCache(cache, key, value, ttlMs, maxEntries, nowMs) {
+  if (!(ttlMs > 0) || !(maxEntries > 0)) return;
+  if (cache.has(key)) cache.delete(key);
+  if (cache.size >= maxEntries) {
+    for (const [k, entry] of cache) {
+      if (nowMs >= entry.expiresAt) cache.delete(k);
+    }
+  }
+  while (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, { value, expiresAt: nowMs + ttlMs });
+}
 
 function createKakaoDecryptRouter({
   getDb,
@@ -45,9 +79,37 @@ function createKakaoDecryptRouter({
   salesReadTokenSha256 = process.env.NENOVA_SALES_READ_TOKEN_SHA256 || '',
   salesRoomId = process.env.NENOVA_SALES_ROOM_ID || '',
   authenticateAdmin = null,
+  scheduleRoomCacheTtlMs = DEFAULT_SCHEDULE_ROOM_CACHE_TTL_MS,
+  scheduleRoomCacheMaxEntries = DEFAULT_SCHEDULE_ROOM_CACHE_MAX_ENTRIES,
+  scheduleFeedCacheTtlMs = DEFAULT_SCHEDULE_FEED_CACHE_TTL_MS,
+  scheduleFeedCacheMaxEntries = DEFAULT_SCHEDULE_FEED_CACHE_MAX_ENTRIES,
+  now = Date.now,
 }) {
   const router = express.Router();
   const _ensuredDbs = new WeakSet();
+  const scheduleRoomCache = new Map();
+  const scheduleRoomInFlight = new Map();
+  const scheduleFeedCache = new Map();
+  const scheduleFeedInFlight = new Map();
+
+  function clearImportScheduleFeedCache() {
+    scheduleRoomCache.clear();
+    scheduleFeedCache.clear();
+  }
+  router.clearImportScheduleFeedCache = clearImportScheduleFeedCache;
+
+  function invalidateScheduleRoomOnImport(room, incomingChatId) {
+    if (!IMPORT_SCHEDULE_ROOMS.includes(room)) return;
+    const prefix = `${room}|`;
+    for (const key of scheduleFeedCache.keys()) {
+      if (key.startsWith(prefix)) scheduleFeedCache.delete(key);
+    }
+    const roomKey = `${room}|nenovakakao`;
+    const cachedRoom = scheduleRoomCache.get(roomKey);
+    if (cachedRoom && (!incomingChatId || cachedRoom.value !== incomingChatId)) {
+      scheduleRoomCache.delete(roomKey);
+    }
+  }
 
   function matchesSha256(provided, expectedHex) {
     if (!provided || !/^[a-f0-9]{64}$/i.test(String(expectedHex || ''))) return false;
@@ -331,6 +393,9 @@ function createKakaoDecryptRouter({
           const externalMessageId = String(msg.external_message_id || msg.id || '').trim();
           if (!text || !externalMessageId) { skipped++; continue; }
 
+          const resolvedChatId = msg.chat_id || null;
+          const resolvedChatroom = msg.chatroom || chatroom || 'unknown';
+          const resolvedSource = source || 'import';
           const result = await db.query(
             `INSERT INTO kakao_messages (external_message_id, chat_id, chatroom, user_id, sender, message, message_type, decryption_method, original_encrypted, source, created_at, timestamp_approximate)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -338,20 +403,25 @@ function createKakaoDecryptRouter({
              RETURNING external_message_id`,
             [
               externalMessageId,
-              msg.chat_id || null,
-              msg.chatroom || chatroom || 'unknown',
+              resolvedChatId,
+              resolvedChatroom,
               msg.user_id || null,
               msg.sender || null,
               text,
               msg.type || 'text',
               msg.decryption_method || null,
               msg.original_encrypted || null,
-              source || 'import',
+              resolvedSource,
               msg.created_at || new Date().toISOString(),
               Boolean(msg.timestamp_approximate),
             ]
           );
-          if (result.rowCount > 0) imported++;
+          if (result.rowCount > 0) {
+            imported++;
+            if (resolvedSource === 'nenovakakao') {
+              invalidateScheduleRoomOnImport(resolvedChatroom, resolvedChatId);
+            }
+          }
           else skipped++;
         } catch (insertErr) {
           console.error('[KakaoDecrypt] import row error:', insertErr.message);
@@ -626,7 +696,44 @@ function createKakaoDecryptRouter({
   });
 
   // ── Nenova 수입 도착 공지방 3개 고정 읽기 피드 (수신은 ERP 등록 승인이 아님) ──
-  const IMPORT_SCHEDULE_ROOMS = ['스케줄방', '빌번호방', '네노바&선율방'];
+  async function resolveImportScheduleRoomId(db, room, fromMs) {
+    const roomCacheKey = `${room}|nenovakakao`;
+    const cachedRoomId = readBoundedCache(scheduleRoomCache, roomCacheKey, now());
+    if (cachedRoomId !== undefined) return cachedRoomId;
+
+    let pendingRoom = scheduleRoomInFlight.get(roomCacheKey);
+    if (!pendingRoom) {
+      const lookbackIso = new Date(fromMs - SCHEDULE_ROOM_LOOKBACK_MS).toISOString();
+      pendingRoom = (async () => {
+        const rooms = await db.query(
+          'SELECT DISTINCT chat_id FROM kakao_messages WHERE chatroom = $1 AND source = $2 AND created_at >= $3::timestamptz LIMIT 2',
+          [room, 'nenovakakao', lookbackIso]
+        );
+        if (!rooms || !Array.isArray(rooms.rows)) throw new Error('Invalid import schedule room query result');
+        if (rooms.rows.length !== 1 || typeof rooms.rows[0].chat_id !== 'string' || !rooms.rows[0].chat_id.trim()) {
+          return null;
+        }
+        const resolvedId = rooms.rows[0].chat_id;
+        writeBoundedCache(
+          scheduleRoomCache,
+          roomCacheKey,
+          resolvedId,
+          scheduleRoomCacheTtlMs,
+          scheduleRoomCacheMaxEntries,
+          now()
+        );
+        return resolvedId;
+      })();
+      scheduleRoomInFlight.set(roomCacheKey, pendingRoom);
+      pendingRoom.finally(() => {
+        if (scheduleRoomInFlight.get(roomCacheKey) === pendingRoom) {
+          scheduleRoomInFlight.delete(roomCacheKey);
+        }
+      }).catch(() => {});
+    }
+    return pendingRoom;
+  }
+
   router.get('/nenova-import-schedule-feed', async (req, res) => {
     res.set('Cache-Control', 'no-store');
 
@@ -699,57 +806,86 @@ function createKakaoDecryptRouter({
     const db = getDb();
     if (!db?.query) return res.status(503).json({ error: 'Service unavailable' });
 
-    try {
-      // Fixed room discovery is read-only and fails closed on identity conflicts.
-      const rooms = await db.query(
-        'SELECT DISTINCT chat_id FROM kakao_messages WHERE chatroom = $1 AND source = $2 LIMIT 2',
-        [requestedRoom, 'nenovakakao']
-      );
-      if (!rooms || !Array.isArray(rooms.rows)) throw new Error('Invalid import schedule room query result');
-      if (rooms.rows.length !== 1 || typeof rooms.rows[0].chat_id !== 'string' || !rooms.rows[0].chat_id.trim()) {
-        return res.status(503).json({ error: 'Nenova import schedule room is unavailable or ambiguous' });
-      }
-      const configuredRoomId = rooms.rows[0].chat_id;
-      const result = await db.query(
-        `SELECT id, external_message_id, chat_id, chatroom, sender, message, message_type, source,
-                created_at, imported_at, timestamp_approximate
-         FROM kakao_messages
-         WHERE chat_id = $1
-           AND chatroom = $2
-           AND source = $3
-           AND created_at >= $4
-           AND created_at < $5
-           AND ($6::text = '' OR external_message_id COLLATE "C" > $6::text COLLATE "C")
-         ORDER BY external_message_id COLLATE "C" ASC
-         LIMIT $7`,
-        [configuredRoomId, requestedRoom, 'nenovakakao', from, to, parsedAfterKey, parsedLimit + 1]
-      );
-      if (!result || !Array.isArray(result.rows)) throw new Error('Invalid import schedule feed query result');
-      const rows = result.rows;
-      if (rows.some(row => !isValidExternalKey(row.external_message_id))) {
-        return res.status(500).json({ error: 'Import schedule feed contains an invalid external message key' });
-      }
-      const messages = rows.slice(0, parsedLimit).map(row => ({
-        id: row.id,
-        external_message_id: row.external_message_id,
-        chat_id: row.chat_id,
-        chatroom: row.chatroom,
-        sender: row.sender,
-        message: row.message,
-        message_type: row.message_type,
-        source: row.source,
-        created_at: row.created_at,
-        imported_at: row.imported_at,
-        timestamp_approximate: row.timestamp_approximate,
-      }));
+    const feedCacheKey = `${requestedRoom}|nenovakakao|${from}|${to}|${parsedAfterKey}|${parsedLimit}`;
+    const cachedResponse = readBoundedCache(scheduleFeedCache, feedCacheKey, now());
+    if (cachedResponse !== undefined) {
+      return res.json(cachedResponse);
+    }
 
-      res.json({
-        ok: true,
-        messages,
-        hasMore: rows.length > parsedLimit,
-        nextAfterKey: messages.length > 0 ? messages[messages.length - 1].external_message_id : null,
-        nextAfterId: null,
-      });
+    try {
+      let inFlight = scheduleFeedInFlight.get(feedCacheKey);
+      if (!inFlight) {
+        inFlight = (async () => {
+          // Fixed room discovery is read-only, uses (chatroom, created_at DESC) bounded lookback, and fails closed on identity conflicts.
+          const configuredRoomId = await resolveImportScheduleRoomId(db, requestedRoom, fromMs);
+          if (!configuredRoomId) {
+            return { status: 503, body: { error: 'Nenova import schedule room is unavailable or ambiguous' } };
+          }
+          const result = await db.query(
+            `SELECT id, external_message_id, chat_id, chatroom, sender, message, message_type, source,
+                    created_at, imported_at, timestamp_approximate
+             FROM (
+               SELECT id, external_message_id, chat_id, chatroom, sender, message, message_type, source,
+                      created_at, imported_at, timestamp_approximate
+               FROM kakao_messages
+               WHERE chatroom = $2
+                 AND created_at >= $4::timestamptz
+                 AND created_at < $5::timestamptz
+                 AND chat_id = $1
+                 AND source = $3
+               OFFSET 0
+             ) AS window_rows
+             WHERE ($6::text = '' OR external_message_id COLLATE "C" > $6::text COLLATE "C")
+             ORDER BY external_message_id COLLATE "C" ASC
+             LIMIT $7`,
+            [configuredRoomId, requestedRoom, 'nenovakakao', from, to, parsedAfterKey, parsedLimit + 1]
+          );
+          if (!result || !Array.isArray(result.rows)) throw new Error('Invalid import schedule feed query result');
+          const rows = result.rows;
+          if (rows.some(row => !isValidExternalKey(row.external_message_id))) {
+            return { status: 500, body: { error: 'Import schedule feed contains an invalid external message key' } };
+          }
+          const messages = rows.slice(0, parsedLimit).map(row => ({
+            id: row.id,
+            external_message_id: row.external_message_id,
+            chat_id: row.chat_id,
+            chatroom: row.chatroom,
+            sender: row.sender,
+            message: row.message,
+            message_type: row.message_type,
+            source: row.source,
+            created_at: row.created_at,
+            imported_at: row.imported_at,
+            timestamp_approximate: row.timestamp_approximate,
+          }));
+
+          const body = {
+            ok: true,
+            messages,
+            hasMore: rows.length > parsedLimit,
+            nextAfterKey: messages.length > 0 ? messages[messages.length - 1].external_message_id : null,
+            nextAfterId: null,
+          };
+          writeBoundedCache(
+            scheduleFeedCache,
+            feedCacheKey,
+            body,
+            scheduleFeedCacheTtlMs,
+            scheduleFeedCacheMaxEntries,
+            now()
+          );
+          return { status: 200, body };
+        })();
+        scheduleFeedInFlight.set(feedCacheKey, inFlight);
+        inFlight.finally(() => {
+          if (scheduleFeedInFlight.get(feedCacheKey) === inFlight) {
+            scheduleFeedInFlight.delete(feedCacheKey);
+          }
+        }).catch(() => {});
+      }
+
+      const outcome = await inFlight;
+      res.status(outcome.status).json(outcome.body);
     } catch {
       console.error('[NenovaImportScheduleFeed] read failed');
       res.status(500).json({ error: 'Internal server error' });
