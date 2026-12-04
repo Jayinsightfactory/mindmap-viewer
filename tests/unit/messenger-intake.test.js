@@ -72,6 +72,19 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
     expect(bad.body.rejected['line-lossy-or-incomplete']).toBe(1);
   });
 
+  test('kakao channel stores notification rows apart from kakao_messages and rejects lossy rows', async () => {
+    const row=good({external_message_id:'notif-abc',chat_id:'notif-room-1',chatroom:'임재용대리',collector:'android-notification'});
+    const body={channel:'kakao',messages:[row]};
+    const first=await call(server,{token:'test-token',body});
+    expect(first.body.imported).toBe(1);
+    expect(inserts()[0][1][0]).toBe('kakao');
+    expect(inserts()[0][1][9]).toBe('android-notification');
+    expect(inserts()[0][0]).not.toContain('kakao_messages');
+    expect((await call(server,{token:'test-token',body})).body.skipped).toBe(1);
+    const noRoomId=await call(server,{token:'test-token',body:{channel:'kakao',messages:[{...row,external_message_id:'notif-2',chat_id:undefined}]}});
+    expect(noRoomId.body.rejected['kakao-lossy-or-incomplete']).toBe(1);
+  });
+
   test('exact LINE lookup binds channel, room, and external ID parameters', async () => {
     const r=await call(server,{method:'GET',path:'/api/messenger/messages?channel=line&chat_id=business&externalMessageId=line-export-test'});
     expect(r.status).toBe(200);
@@ -89,7 +102,7 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
   });
 
   test('rejects unknown channels and oversized batches', async () => {
-    const bad = await call(server, { token: 'test-token', body: { channel: 'kakao', messages: [] } });
+    const bad = await call(server, { token: 'test-token', body: { channel: 'telegram', messages: [] } });
     expect(bad.status).toBe(400);
     const big = await call(server, { token: 'test-token', body: { channel: 'wechat', messages: new Array(501).fill(good()) } });
     expect(big.status).toBe(413);
@@ -167,7 +180,7 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
   });
 
   test('the read endpoint validates channel and dates', async () => {
-    const bad = await call(server, { method: 'GET', path: '/api/messenger/messages?channel=kakao' });
+    const bad = await call(server, { method: 'GET', path: '/api/messenger/messages?channel=telegram' });
     expect(bad.status).toBe(400);
     const badDate = await call(server, { method: 'GET', path: '/api/messenger/messages?startDate=yesterday' });
     expect(badDate.status).toBe(400);
