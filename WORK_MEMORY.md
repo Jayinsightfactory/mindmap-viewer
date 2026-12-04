@@ -2714,3 +2714,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: 사장님 쪽 보내는 열쇠 종류 확인(저장소·nenova-pm·hq tools 에 호출 스크립트 없음 → 임의 호출 열쇠 불명) 뒤 업무 시간 밖에 합치기
 4. 검증 상태: 신규 16/16, 전체 539 중 536 통과(기존 실패 3건 main 에서도 실패). 미검증: 실서버 동작, 사장님 실제 열쇠의 관리자 통과 여부
 5. 주의/잠금: server.js 의 명령 경로 라인. 합치지 않음. 연결 목표: g14 / 학습 반영: 없음
+
+## 2026-12-04 수입 도착 공지방 읽기 피드(`nenova-import-schedule-feed`) 쿼리 고속화 및 캐시·중복요청 합치기 반영
+- 요약: `GET /api/kakao/nenova-import-schedule-feed` 호출마다 실행되던 `SELECT DISTINCT chat_id` 전체 이력 힙 스캔을 `(chatroom, created_at DESC)` 인덱스를 타는 최근 90일 범위 조회 + 10분 인메모리 캐시(최대 128개·중복/결측 미캐시 보안 가드 유지·동시 조회 single-flight)로 전환하고, 본문 조회 SQL에 `(chatroom, created_at DESC)` 인덱스 선행 서브쿼리(`OFFSET 0` 플래너 펜스)를 적용해 `external_message_id` 전체 인덱스 스캔 역전을 차단했다. 또한 인증 통과 후 동작하는 20초 응답 캐시(최대 64개 키 `chatroom|source|start|end|after|limit`, `inFlight` 중복 합치기, `/api/kakao/import` 신규 수신 시 즉시 무효화)를 추가해 다중 워커·서버 동시 조회 시 PostgreSQL 중복 쿼리를 원천 차단했다. 연결 목표: `g01`, `g18`, `g19`.
+- 검색어: nenova-import-schedule-feed kakao-decrypt scheduleRoomCache scheduleFeedCache single-flight inFlight idx_kakao_messages_chatroom_created_at 수입 도착 공지방 캐시 고속화
+1. 작업 위치: `mindmap-viewer` / `perf/kakao-import-schedule-feed` / `C:\Users\USER\mv-agy-kakao-feed-fast` / PR 생성 및 main 병합 진행
+2. 완료된 것: `routes/kakao-decrypt.js` (`nenova-import-schedule-feed` 인덱스 범위 스캔·10분 방 식별자 캐시·20초 응답 캐시·single-flight·import 무효화), `tests/unit/nenova-import-schedule-feed.test.js` (단위 시험 4건 추가, 총 13건)
+3. 남은 할 일: PR 생성 → CI 통과 확인 → squash 병합 → Railway 재배포 헬스·엔드포인트 응답 확인 → 워크트리 정리 및 중앙지휘실 동기화
+4. 검증 상태: `node --check routes/kakao-decrypt.js` PASS, `tests/unit/nenova-import-schedule-feed.test.js` 13/13 PASS, 카톡 관련 5개 스위트 59/59 PASS, 전체 `npm test` 51/51 suites (543/543 tests) PASS, `pstack-verify.cjs` 검증 예정
+5. 주의/잠금: 직원 PC 데몬 파일(`daemon/**`) 및 DB DDL 마이그레이션 0건 수정. 동명 채팅방 중복 시 503 차단 계약·반환 스키마·커서 정렬 100% 동일 유지. 연결 목표: g01, g18, g19 / 학습 반영: 반영완료
