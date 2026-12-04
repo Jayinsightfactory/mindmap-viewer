@@ -238,7 +238,12 @@ async function runBatch() {
   console.log(`[shadow] 예측점 ${points.length} 중 ${batch.length} 처리 (모델 ${MODEL}, 기채점 스킵 ${skippedSeen})`);
   // 점마다 즉시 적재(중단돼도 부분진행 보존)
   let posted = 0;
+  // [2026-12-02] 작업 스케줄러 실행제한(30분)에 걸리면 node 출력이 통째로 사라져 로그에 START만 남는다(12/02 02:10 사례).
+  //   점당 CLI 호출이 느려지면(최악 점당 300초) 30점이 제한을 넘기므로 스스로 시간 예산을 두고 정상 종료한다.
+  const DEADLINE = Date.now() + (parseInt(process.env.SHADOW_DEADLINE_MIN) || 24) * 60e3;
+  let cut = 0;
   for (const p of batch) {
+    if (Date.now() > DEADLINE) { cut = batch.length - batch.indexOf(p); console.warn(`[shadow] 시간 예산 초과 — 남은 ${cut}점은 다음 배치로 넘김(CLI 응답 지연 의심: ${_lastCliError || '원인 미기록'})`); break; }
     const msgs = await recentMessages(p.winFrom, p.winTo);
     const useProc = !!PROC[p.who] && (batch.indexOf(p) % 2 === 0); // A/B 반반
     const r = await predictAndScore(p.who, p.sessionKey, p.cutIdx, p.prefix, p.actual, p.thumb, msgs, useProc);
