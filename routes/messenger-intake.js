@@ -7,7 +7,7 @@
  * 한 건의 모양은 kakao_messages 와 같은 칸 이름 + channel(어느 앱) · direction(받은 글/보낸 글) · collector(가져온 방법).
  *
  *   POST /api/messenger/import    운영 PC 수집기가 보냄. 인증 = 카톡 수신과 같은 수신 토큰(새 비밀값 없음).
- *        { channel: 'wechat'|'whatsapp'|'email', messages: [{ external_message_id, chatroom, sender, message, created_at, ... }] }
+ *        { channel: 'wechat'|'whatsapp'|'email'|'line'|'kakao', messages: [{ external_message_id, chatroom, sender, message, created_at, ... }] }
  *        email(네이버웍스 업무 메일, 2026-12-02)만 subject(제목, 200자)와 meta(받는 사람·참조·메일함·첨부 목록, 16KB)를 더 받는다.
  *        첨부 파일 자체는 DB에 넣지 않는다(이름·크기·해시만 meta 에).
  *        중복 제거 = (channel, external_message_id) 유일. 같은 묶음을 다시 보내도 건수가 늘지 않는다.
@@ -20,7 +20,8 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const CHANNELS = ['wechat', 'whatsapp', 'email', 'line'];
+// kakao(2026-12-05): 운영 PC 휴대폰 알림으로 모은 카톡 전체 방(승인 전 방 포함) 보관용. 기존 카톡 통로(kakao_messages)와 섞지 않는다.
+const CHANNELS = ['wechat', 'whatsapp', 'email', 'line', 'kakao'];
 const TYPES = ['text', 'image', 'file', 'audio', 'video', 'system', 'other'];
 const COLLECTORS = ['export-file', 'local-db', 'linked-device', 'ui-read', 'official-api', 'manual', 'android-notification'];
 const MAX_BATCH = 500;
@@ -71,9 +72,9 @@ function normalize(msg, channel) {
   if (!chatroom) return { error: 'no-room' };
   if (!text && !attachment) return { error: 'empty' };
   if (!isIso(msg.created_at)) return { error: 'bad-time' };
-  if (channel === 'line' && (!msg.chat_id || msg.message !== text || msg.chatroom !== chatroom
+  if ((channel === 'line' || channel === 'kakao') && (!msg.chat_id || msg.message !== text || msg.chatroom !== chatroom
       || msg.external_message_id !== externalId || String(msg.sender || '').length > 120)) {
-    return { error: 'line-lossy-or-incomplete' };
+    return { error: `${channel}-lossy-or-incomplete` };
   }
   const type = TYPES.includes(msg.type) ? msg.type : 'text';
   const direction = msg.direction === 'in' || msg.direction === 'out' ? msg.direction : null;
