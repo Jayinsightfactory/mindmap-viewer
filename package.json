@@ -53,7 +53,7 @@
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.5",
     "express-session": "^1.19.0",
-    "googleapis": "^118.0.0",
+    "googleapis": "^191.0.0",
     "helmet": "^8.1.0",
     "mammoth": "^1.11.0",
     "nodemailer": "^10.1.4",
@@ -66,7 +66,7 @@
     "pdf-parse": "^2.4.5",
     "ulid": "^3.0.2",
     "winston": "^3.19.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "xlsx": "^0.18.5",
     "zod": "^4.6.7"
   },
@@ -74,7 +74,7 @@
     "@anthropic-ai/sdk": "^0.39.0",
     "html-pdf-node": "^1.0.8",
     "mssql": "^11.0.1",
-    "node-fetch": "^2.7.0",
+    "node-fetch": "^3.2.10",
     "pg": "^8.13.0",
     "uiohook-napi": "^1.5.5"
   },
