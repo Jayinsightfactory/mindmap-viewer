@@ -2732,3 +2732,10 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: 사장님 승인 후 평일 08:30~18:20 밖에 합치기·배포 후 무인증 요청 401/집계 확인. 접두사(orbit_)만 보는 /api/admin 쓰기 경로 8개와 /api/admin/workspaces(orbit-os.html 이 토큰 안 보냄)·orbit-one.html 은 별도 수정 필요
 4. 검증 상태: 시험 신규 13/13, 전체 536개 중 533 통과(기존 실패 3건 main 에서도 실패). 운영 서버는 읽기 GET 2회(필드·건수만). 미검증: 수정 후 실서버 동작, 직원 PC 영향
 5. 주의/잠금: server.js 의 daemon-health·위 9개 경로 라인. 연결 목표: g14 / 학습 반영: 없음
+
+## 2026-12-06 전산 대조 공백(김도준 12/04) 조사
+- 12/04 00:18Z 저장 2건=엑셀 파일(49-1 중국 원가자료.xlsx) Ctrl+S, 화면 이름 빈칸 → no_change 오인. isExcelFileSave 추가(not_covered)
+- 00:24Z 확정 55저장 혼합건·00:19Z 거래처 관리(#166 반영분)는 코드 변경 없음, 원천 /api/ops/erp-change-log 토큰 없어 미검증
+- 위치: mindmap-viewer / fix/erp-excel-save / ../mv-inv-excelsave / PR 생성 / 남은일: PM 머지 / 검증: jest 17 통과, 운영 재대조 미검증 / 주의: erp-change-link.js
+- 연결 목표: 미확인 / 학습 반영: 없음
+검색어: erpgap 김도준 엑셀 파일 저장 no_change isExcelFileSave
