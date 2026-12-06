@@ -2739,3 +2739,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 위치: mindmap-viewer / fix/erp-excel-save / ../mv-inv-excelsave / PR 생성 / 남은일: PM 머지 / 검증: jest 17 통과, 운영 재대조 미검증 / 주의: erp-change-link.js
 - 연결 목표: 미확인 / 학습 반영: 없음
 검색어: erpgap 김도준 엑셀 파일 저장 no_change isExcelFileSave
+
+## 2026-12-06 업무 파일 백필 재부팅 폭주 차단 · 전역 단일 레인 업로드 큐(5초/건) · 4xx 무재시도
+- 요약: `src/work-file-uploader.js`에 (1) `~/.orbit/drive-backfill-done.json` 중간 진행 저장(20건마다·종료 시) + 완료 키(`path+mtime+size`) + 영구 실패/잠금 건너뛰기 목록(최대 3회)을 도입해 `found.length > 1000`·잠금 파일·재부팅 시 무한 재시도/중복 업로드를 차단했고, (2) `backfill()`·실시간 `onFileChange()`·`drainRetries()`가 공유하는 전역 단일 레인 큐(`concurrency=1`, 최소 간격 `5000ms`, PC당 최대 `12 req/min`)와 (3) 부팅 후 백필 시작 지터 `2~10분`, (4) `429`/`5xx` `Retry-After`+지수 백오프 지터 및 영구 `4xx(400/401/403/404/413/415/422)` 무재시도를 적용했다. `src/egress-monitor.js`에도 `429 Retry-After` 쿨다운·영구 `4xx` 재큐잉 차단을 최소 반영했다.
+- 검색어: work-file-uploader BACKFILL_MARK drive-backfill-done.json single-lane concurrency 5000ms Retry-After PERMANENT_4XX egress-monitor
+1. 작업 위치: `mindmap-viewer` / `fix/work-drive-backfill-ratelimit` / `C:\Users\USER\mv-agy-track3` / PR 생성·CI·머지 진행
+2. 완료된 것: `src/work-file-uploader.js`, `src/egress-monitor.js`, `tests/unit/work-file-uploader-track3.test.js` (30건 동시 `onFileChange`·`429`·`400`·잠금 파일·재시작 시뮬레이션 4건)
+3. 남은 할 일: PR 생성 → CI 통과 → squash 머지 → worktree 정리 및 `sync-nenova-hq.js` 관제 동기화
+4. 검증 상태: `tests/work-file-uploader.check.js` PASS, `tests/unit/work-file-uploader-track3.test.js` 4/4 PASS, 전체 `npm test` 54/54 suites (573/573 tests) PASS, `pstack-verify.cjs` PASS. 미검증: 실직원 PC 배포 후 데몬 재시작 실측
+5. 주의/잠금: 기존 `tests/unit/work-file-uploader.test.js` 및 `work-file-uploader-throttle.test.js` 계약 100% 유지. 연결 목표: g01, g14, g18 / 학습 반영: 없음

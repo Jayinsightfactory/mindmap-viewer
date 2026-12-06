@@ -192,6 +192,23 @@ async function resolveSourceFile(evt) {
   if (!fp) { try { fp = searchByName(key); } catch {} }
   const r = fp ? { fp, meta, at: Date.now() } : null; if (r) _pathCache.set(key, r); return r;
 }
+const PERMANENT_4XX = new Set([400, 401, 403, 404, 413, 415, 422]);
+const _permFailedSnapSha = new Set();
+let _ingestCooldownUntil = 0;
+let _flushCooldownUntil = 0;
+
+function _parseRetryAfterMs(headers, fallbackMs) {
+  try {
+    const raw = headers && headers.get && headers.get('retry-after');
+    if (raw == null || raw === '') return fallbackMs;
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec >= 0) return Math.min(5 * 60 * 1000, Math.max(fallbackMs, sec * 1000));
+    const ts = Date.parse(String(raw));
+    if (Number.isFinite(ts)) return Math.min(5 * 60 * 1000, Math.max(fallbackMs, ts - Date.now()));
+  } catch {}
+  return fallbackMs;
+}
+
 async function snapshot(fp, evt, cfg) {
   if (!SNAP_EXT.test(fp)) return { snapshot: false, why: 'ext' };
   let st; try { st = fs.statSync(fp); } catch { return { snapshot: false, why: 'stat' }; }
@@ -199,6 +216,8 @@ async function snapshot(fp, evt, cfg) {
   let sha; try { sha = await hashFileStream(fp); } catch { return { snapshot: false, why: 'locked' }; }
   const base = { sha, size: st.size, path: fp.slice(0, 400) };
   if (loadSnapSent().has(sha)) return { ...base, snapshot: true, why: 'already' };
+  if (_permFailedSnapSha.has(sha)) return { ...base, snapshot: false, why: 'permanent_4xx' };
+  if (Date.now() < _ingestCooldownUntil) return { ...base, snapshot: false, why: 'cooldown' };
   let fileBlob; try { fileBlob = await openFileBlob(fp); } catch { return { snapshot: false, why: 'locked' }; }
   const form = new FormData();
   form.append('file', fileBlob, path.basename(fp)); form.append('filename', path.basename(fp));
@@ -208,7 +227,14 @@ async function snapshot(fp, evt, cfg) {
   try {
     const r = await fetch(`${cfg.url}/api/work/drive-ingest`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token }, body: form, signal: AbortSignal.timeout(uploadTimeoutMs(st.size)) });
     const j = await r.json().catch(() => ({}));
-    if (r.ok && j.success) { loadSnapSent().add(sha); saveSnapSent(); _stats.snapshots++; return { ...base, snapshot: true, why: j.duplicate ? 'dup' : 'uploaded' }; }
+    if (r.ok && j.success) { _ingestCooldownUntil = 0; loadSnapSent().add(sha); saveSnapSent(); _stats.snapshots++; return { ...base, snapshot: true, why: j.duplicate ? 'dup' : 'uploaded' }; }
+    if (r.status === 429 || r.status >= 500) {
+      const waitMs = _parseRetryAfterMs(r.headers, r.status === 429 ? 30000 : 15000);
+      _ingestCooldownUntil = Math.max(_ingestCooldownUntil, Date.now() + waitMs);
+    } else if (PERMANENT_4XX.has(r.status) || (r.status >= 400 && r.status < 500 && r.status !== 408)) {
+      if (_permFailedSnapSha.size >= 1000) _permFailedSnapSha.clear();
+      _permFailedSnapSha.add(sha);
+    }
     return { ...base, snapshot: false, why: 'http ' + r.status + ' ' + (j.error || '') };
   } catch (e) { return { ...base, snapshot: false, why: 'network ' + e.message }; }
 }
@@ -223,14 +249,25 @@ async function enrich(e, cfg) {
 
 // ── 전송 ─────────────────────────────────────────────────────────────────────
 async function flush() {
-  if (!_queue.length || !_getCfg) return;
+  if (!_queue.length || !_getCfg || Date.now() < _flushCooldownUntil) return;
   let cfg = null; try { cfg = await _getCfg(); } catch {}
   if (!cfg || !cfg.enabled || !cfg.url || !cfg.token) return; // 드라이브 기능이 꺼진 PC는 이력도 보내지 않는다(같은 게이트)
   const raw = _queue.splice(0, 100).map((e) => ({ ...e, orbitUserId: cfg.userId || '', userName: cfg.userName || '' }));
   const batch = []; for (const e of raw) batch.push(await enrich(e, cfg));
   try {
     const r = await fetch(`${cfg.url}/api/work/drive-egress`, { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' }, body: JSON.stringify({ events: batch }), signal: AbortSignal.timeout(30000) });
-    if (!r.ok) throw new Error('http ' + r.status);
+    if (!r.ok) {
+      if (PERMANENT_4XX.has(r.status) || (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429)) {
+        _stats.failed += batch.length; _stats.lastError = 'send: http ' + r.status;
+        return; // 영구 4xx는 재큐잉하지 않는다
+      }
+      if (r.status === 429 || r.status >= 500) {
+        const waitMs = _parseRetryAfterMs(r.headers, 30000);
+        _flushCooldownUntil = Math.max(_flushCooldownUntil, Date.now() + waitMs);
+      }
+      throw new Error('http ' + r.status);
+    }
+    _flushCooldownUntil = 0;
     _stats.sent += batch.length; _stats.lastSentAt = new Date().toISOString();
   } catch (e) { _stats.failed += batch.length; _stats.lastError = 'send: ' + e.message; _queue.unshift(...batch.slice(0, 100)); }
 }
