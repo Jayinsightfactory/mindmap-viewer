@@ -8,9 +8,13 @@ const os = require('node:os');
 const { decide } = require('../src/work-file-uploader');
 const { createApprovedPoll, locallyAvailable, resolveWorkRoot } = require('../src/work-drive-onedrive');
 
-test('CI shorthand remains private outside the approved context', () => {
-  assert.equal(decide({ filename: 'CI.pdf' }), 'no-signal');
+test('CI shorthand is a work signal on the file name itself; personal/ext filters still win in the approved context', () => {
+  // 2026-12-06 본편: 수입 CI 서류를 받으려고 WORK_RE 에 \bci\b 가 들어갔다. 그래서 «CI.pdf» 는 승인 폴더 안팎 모두 업무 신호로 통과한다
+  //   (승인 폴더 전용 규칙이던 것을 본편이 전체로 넓힌 상태 — 이 PR 이 되돌리지 않는다).
+  assert.equal(decide({ filename: 'CI.pdf' }), 'ok');
   assert.equal(decide({ filename: 'CI.pdf', approvedOneDrive: true }), 'ok');
+  // 업무 신호가 전혀 없는 파일은 여전히 조용히 버린다(개인·확인 불가 파일이 서버로 새지 않게).
+  assert.equal(decide({ filename: 'notes.pdf' }), 'no-signal');
   assert.equal(decide({ filename: '개인 CI.pdf', approvedOneDrive: true }), 'personal');
   assert.equal(decide({ filename: 'CI.pdf.crdownload', approvedOneDrive: true }), 'ext');
 });
