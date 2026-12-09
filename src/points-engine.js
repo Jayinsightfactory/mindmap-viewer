@@ -32,9 +32,11 @@
  */
 
 const express = require('express');
+const { BoundedMap, registerCache } = require('./memory-bounds');
 
-// ─── 포인트 저장소 (인메모리) ─────────────────────────────────────────────────
-const pointsLedger = new Map(); // userId → { balance, totalEarned, totalSpent, history[] }
+// ─── 포인트 저장소 (인메모리, LRU 2000명 상한) ────────────────────────────────
+const pointsLedger = new BoundedMap({ maxEntries: 2000 }); // userId → { balance, totalEarned, totalSpent, history[] }
+registerCache('pointsLedger', () => pointsLedger.size, (now) => pointsLedger.prune(now));
 
 // ─── 적립 규칙 ────────────────────────────────────────────────────────────────
 const EARN_RULES = {
@@ -122,6 +124,7 @@ function spendPoints(userId, rewardId, cost) {
     balance: account.balance,
     at:      new Date().toISOString(),
   });
+  if (account.history.length > 500) account.history = account.history.slice(0, 500);
 
   return { userId, spent: cost, balance: account.balance };
 }

@@ -19,9 +19,11 @@
 
 const express = require('express');
 const path    = require('path');
+const { BoundedMap, registerCache } = require('../src/memory-bounds');
 
-// ─── 오너십 저장소 (인메모리) ─────────────────────────────────────────────────
-const ownershipMap = new Map(); // filePath → { owner, team, since }
+// ─── 오너십 저장소 (인메모리, LRU 2000건 상한) ────────────────────────────────
+const ownershipMap = new BoundedMap({ maxEntries: 2000 }); // filePath → { owner, team, since }
+registerCache('ontologyOwnership', () => ownershipMap.size, (now) => ownershipMap.prune(now));
 
 // ─── 파일 확장자 → 언어 매핑 ─────────────────────────────────────────────────
 const EXT_LANG = {

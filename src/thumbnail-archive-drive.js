@@ -44,8 +44,9 @@ function isThumbnailDriveConfigured(env = process.env) {
  * @param {Function} [opts.tokenProvider] access token 공급자(기본 서비스 계정 JWT)
  */
 function createDriveUploader({ env = process.env, tokenProvider } = {}) {
+  const { BoundedMap } = require('./memory-bounds');
   const getToken = tokenProvider || archiver.getServiceAccountToken;
-  const folderCache = new Map(); // `${parentId}|${name}` → folderId
+  const folderCache = new BoundedMap({ maxEntries: 500, ttlMs: 6 * 60 * 60 * 1000 }); // `${parentId}|${name}` → folderId
   let seq = 0;
 
   async function ensureFolder(token, name, parentId) {

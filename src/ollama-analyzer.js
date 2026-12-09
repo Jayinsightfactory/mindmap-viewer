@@ -318,14 +318,17 @@ function queryOllama(prompt) {
   });
 }
 
-// ── 세션별 AI 분류 캐시 ─────────────────────────────────────
-const _sessionClassifyCache = {};   // sessionId → { purposeLabel, macroCat, goal, ts }
+// ── 세션별 AI 분류 캐시 (LRU 500건 + 1시간 TTL) ──────────────
+const { BoundedMap, registerCache } = require('./memory-bounds');
+const _SESSION_CLASSIFY_TTL_MS = 3600000;
+const _sessionClassifyCache = new BoundedMap({ maxEntries: 500, ttlMs: _SESSION_CLASSIFY_TTL_MS });
+registerCache('ollamaSessionCache', () => _sessionClassifyCache.size, (now) => _sessionClassifyCache.prune(now));
 
 // 세션 이벤트를 AI로 분류 (Haiku 우선 → 룰 기반 폴백)
 async function classifySession(sessionId, events) {
   // 캐시 확인 (1시간 유효)
-  const cached = _sessionClassifyCache[sessionId];
-  if (cached && Date.now() - cached.ts < 3600000) return cached;
+  const cached = _sessionClassifyCache.get(sessionId);
+  if (cached && Date.now() - cached.ts < _SESSION_CLASSIFY_TTL_MS) return cached;
 
   // 이벤트 요약 생성
   const userMsgs = events
@@ -396,7 +399,7 @@ JSON으로만 응답:
     goal:         result.goal || '',
     ts:           Date.now(),
   };
-  _sessionClassifyCache[sessionId] = entry;
+  _sessionClassifyCache.set(sessionId, entry);
   return entry;
 }
 
@@ -414,7 +417,7 @@ async function classifySessionsBulk(sessionsData) {
 }
 
 function getSessionClassification(sessionId) {
-  return _sessionClassifyCache[sessionId] || null;
+  return _sessionClassifyCache.get(sessionId) || null;
 }
 
-module.exports = { init, addEvent, getLearnedInsights, classifySession, classifySessionsBulk, getSessionClassification };
+module.exports = { init, addEvent, getLearnedInsights, classifySession, classifySessionsBulk, getSessionClassification, _sessionClassifyCache };

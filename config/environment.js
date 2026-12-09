@@ -20,7 +20,7 @@ const IS_PG         = !!process.env.DATABASE_URL;
 const IS_DEV        = process.env.AUTH_DISABLED === '1';
 
 // ─── 메모리 관리 ──────────────────────────────────────────────────────────
-const HEAP_LIMIT_MB    = parseInt(process.env.HEAP_LIMIT_MB) || 580;  // Railway 768MB 힙 기준 안전마진
+const HEAP_LIMIT_MB    = parseInt(process.env.HEAP_LIMIT_MB) || 1050; // Railway 1536MB 힙 기준 안전마진
 const MAX_EVENTS_LOAD  = parseInt(process.env.MAX_EVENTS_LOAD) || 200; // OOM 방지 이벤트 상한
 
 // ─── 파일 경로 ────────────────────────────────────────────────────────────

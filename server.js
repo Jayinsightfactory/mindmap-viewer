@@ -59,21 +59,26 @@ const path         = require('path');
 const _eventValueJudge = require('./src/event-value-judge'); // /api/hook 저장 가치 판정(daemon.update 반복 컷)
 const { shared: _pcLinkCache, decideUserId: _decidePcUserId, splitProvisionalDaemons: _splitProvisionalDaemons, canAutoLink: _canAutoLink, planInlineThumbs: _planInlineThumbs, AUTO_LINK_GUARD_SQL: _AUTO_LINK_GUARD_SQL } = require('./src/pc-link-cache'); // [2026-11-23] hostname→번호 조회 캐시(PG 조회 실패 시 임시 번호 pc_ 누수 방지)
 const _daemonCmdQueue = require('./src/daemon-command-queue'); // [2026-10-21] 원격 명령 안전장치(만료·소비확인·중복억제·자동정리)
+const _memBounds = require('./src/memory-bounds');
+const { BoundedMap } = _memBounds;
 // rate-limit: 인메모리 구현 (express-rate-limit v8 Railway 프록시 호환 문제 대체)
-const _rlStore = new Map();
 const _RL_MAX_ENTRIES = 5000; // 메모리 상한
+const _rlStore = new BoundedMap({ maxEntries: _RL_MAX_ENTRIES, ttlMs: 30 * 60 * 1000 });
+_memBounds.registerCache('rateLimit', () => _rlStore.size, (now) => {
+  let removed = 0;
+  for (const [key, entry] of _rlStore) {
+    if (now > entry.resetAt) { _rlStore.delete(key); removed++; }
+  }
+  return removed + _rlStore.prune(now);
+});
 // 만료된 엔트리만 정리 (전체 리셋 대신 개별 만료 — 메모리 안정)
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of _rlStore) {
     if (now > entry.resetAt) _rlStore.delete(key);
   }
-  // 상한 초과 시 가장 오래된 절반 삭제
-  if (_rlStore.size > _RL_MAX_ENTRIES) {
-    const keys = [..._rlStore.keys()];
-    for (let i = 0; i < keys.length / 2; i++) _rlStore.delete(keys[i]);
-  }
-}, 60 * 1000); // 1분마다 정리
+  _rlStore.prune(now);
+}, 60 * 1000).unref(); // 1분마다 정리
 const rateLimit = ({ windowMs = 900000, max = 2000 } = {}) => (req, res, next) => {
   // 인증된 사용자는 토큰 기반 키 (같은 IP 공유 시 독립 카운트)
   const authToken = (req.headers.authorization || '').replace('Bearer ', '').trim();
@@ -700,14 +705,21 @@ app.get('/api/install-now.ps1', (req, res) => {
 app.use('/chrome-extension', express.static(path.join(__dirname, 'chrome-extension')));
 
 // ─── 로그인 브루트포스 방지 (15분 당 10회) ────────────────────────────────────
-const _loginStore = new Map();
+const _loginStore = new BoundedMap({ maxEntries: 2000, ttlMs: 30 * 60 * 1000 });
+_memBounds.registerCache('loginLimit', () => _loginStore.size, (now) => {
+  let removed = 0;
+  for (const [key, entry] of _loginStore) {
+    if (now > entry.resetAt) { _loginStore.delete(key); removed++; }
+  }
+  return removed + _loginStore.prune(now);
+});
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of _loginStore) {
     if (now > entry.resetAt) _loginStore.delete(key);
   }
-  if (_loginStore.size > 2000) _loginStore.clear();
-}, 60 * 1000);
+  _loginStore.prune(now);
+}, 60 * 1000).unref();
 const loginLimiter = (req, res, next) => {
   const key = `login:${req.body?.email || req.ip || 'unknown'}`;
   const windowMs = 15 * 60 * 1000;
@@ -732,7 +744,14 @@ const _sessionSecret = (() => {
   console.warn('[SECURITY] SESSION_SECRET 환경변수가 설정되지 않았습니다. 랜덤 시크릿 사용 중 — 프로덕션에서는 반드시 설정하세요.');
   return fallback;
 })();
+const _sessionStore = new session.MemoryStore();
+_memBounds.registerCache(
+  'sessions',
+  () => (_sessionStore.sessions ? Object.keys(_sessionStore.sessions).length : 0),
+  (now) => _memBounds.pruneSessionStore(_sessionStore, { maxSessions: 500, now })
+);
 app.use(session({
+  store:             _sessionStore,
   secret:            _sessionSecret,
   resave:            false,
   saveUninitialized: false,
@@ -757,21 +776,15 @@ app.use(oauthPassport.session());
  * @param {string} [channelFilter]  - 채널 ID 필터
  * @returns {{ nodes: Node[], edges: Edge[] }}
  */
-// ── 그래프 캐시 (5초 TTL) ─ 매 요청마다 전체 재빌드 방지 ──
-const _graphCache = new Map();
+// ── 그래프 캐시 (60초 TTL, LRU 10건) ─ 매 요청마다 전체 재빌드 방지 ──
 const GRAPH_CACHE_TTL = 60000; // 60초 캐시 (OOM 방지)
+const _graphCache = new BoundedMap({ maxEntries: 10, ttlMs: GRAPH_CACHE_TTL });
+_memBounds.registerCache('graphCache', () => _graphCache.size, (now) => _graphCache.prune(now));
 async function _getCachedGraph(key, builder) {
   const cached = _graphCache.get(key);
   if (cached && Date.now() - cached.ts < GRAPH_CACHE_TTL) return cached.graph;
   const graph = await builder();
   _graphCache.set(key, { graph, ts: Date.now() });
-  // 캐시 엔트리 10개 초과 시 전부 정리 (OOM 방지)
-  if (_graphCache.size > 10) {
-    const now = Date.now();
-    for (const [k, v] of _graphCache) { if (now - v.ts > GRAPH_CACHE_TTL) _graphCache.delete(k); }
-    // 그래도 많으면 전부 삭제
-    if (_graphCache.size > 10) _graphCache.clear();
-  }
   return graph;
 }
 
@@ -1349,10 +1362,38 @@ const { sendUpdateEmail, sendPerfIssueEmail } = (() => { try { return require('.
 // → 사용자별 분리 큐 + 라운드로빈으로 교체: 한 사람이 폭주해도 다른 사람 슬롯을 뺏지 않는다.
 if (!global._visionQueueByUser) global._visionQueueByUser = new Map(); // userId → [items](오래된→최신), 상한 초과시 가장 오래된 것부터 버림
 const _VISION_PER_USER_MAX = 6; // 사용자당 보관 상한(이미지 최대 5MB 게이트 있음 — 워스트케이스도 힙 예산 안전)
+const _VISION_MAX_USERS = 40;
+const _VISION_QUEUE_MAX_BYTES = (parseInt(process.env.VISION_QUEUE_MAX_MB, 10) || 48) * 1024 * 1024;
+const _VISION_QUEUE_TTL_MS = 30 * 60 * 1000;
 // 레거시 배열도 병행 유지 — src/server-vision-worker.js·src/vision-processor.js·services/memory-manager.js가
 // ANTHROPIC_API_KEY 설정 시 이 배열을 직접 splice/shift로 소비하는 별도(현재 휴면) 유료 경로라 끊으면 안 됨.
 if (!global._visionImageQueue) global._visionImageQueue = [];
-const _VISION_LEGACY_MAX = 20;
+const _VISION_LEGACY_MAX = 10;
+const _VISION_LEGACY_MAX_BYTES = 16 * 1024 * 1024;
+_memBounds.registerCache(
+  'visionQueue',
+  () => _memBounds.getVisionQueueStats(global._visionQueueByUser),
+  (now) => _memBounds.enforceVisionQueueBounds(global._visionQueueByUser, {
+    maxUsers: _VISION_MAX_USERS,
+    maxPerUser: _VISION_PER_USER_MAX,
+    maxTotalBytes: _VISION_QUEUE_MAX_BYTES,
+    ttlMs: _VISION_QUEUE_TTL_MS,
+    now,
+    onEvict: (it) => _visionSpoolEvicted(it),
+  }).evicted
+);
+_memBounds.registerCache(
+  'visionLegacyQueue',
+  () => (Array.isArray(global._visionImageQueue) ? global._visionImageQueue.length : 0),
+  () => {
+    if (!process.env.ANTHROPIC_API_KEY && Array.isArray(global._visionImageQueue) && global._visionImageQueue.length > 0) {
+      const n = global._visionImageQueue.length;
+      global._visionImageQueue.length = 0;
+      return n;
+    }
+    return 0;
+  }
+);
 function _visionQueuePush(item) {
   const uid = item.userId || 'unknown';
   if (!global._visionQueueByUser.has(uid)) global._visionQueueByUser.set(uid, []);
@@ -1381,8 +1422,23 @@ function _visionQueuePush(item) {
     for (let i = 1; i < q.length - 1; i++) if ((q[i]._val ?? 1) < (q[idx]._val ?? 1)) idx = i;
     _visionSpoolEvicted(q.splice(idx, 1)[0]);
   }
-  global._visionImageQueue.push(item);
-  while (global._visionImageQueue.length > _VISION_LEGACY_MAX) global._visionImageQueue.shift();
+  _memBounds.enforceVisionQueueBounds(global._visionQueueByUser, {
+    maxUsers: _VISION_MAX_USERS,
+    maxPerUser: _VISION_PER_USER_MAX,
+    maxTotalBytes: _VISION_QUEUE_MAX_BYTES,
+    ttlMs: _VISION_QUEUE_TTL_MS,
+    onEvict: (it) => _visionSpoolEvicted(it),
+  });
+  // 레거시 배열은 ANTHROPIC_API_KEY가 실제로 설정돼 소비 경로가 활성일 때만 복제 (미설정 시 base64 좀비 점유 차단)
+  if (process.env.ANTHROPIC_API_KEY) {
+    global._visionImageQueue.push(item);
+    let legacyBytes = 0;
+    for (const it of global._visionImageQueue) legacyBytes += _memBounds.estimateBytes(it);
+    while (global._visionImageQueue.length > _VISION_LEGACY_MAX || (legacyBytes > _VISION_LEGACY_MAX_BYTES && global._visionImageQueue.length > 1)) {
+      const dropped = global._visionImageQueue.shift();
+      legacyBytes = Math.max(0, legacyBytes - _memBounds.estimateBytes(dropped));
+    }
+  }
 }
 // 장면 가치: 업무 도구(전산·엑셀·시트·PDF·드라이브·메일 첨부) 2 / 그 외 1 / 메신저 0, 입력 직후(keyboard_flush) +1 — 입력값이 화면에 남은 상태라 필드값이 읽힌다.
 const _VISION_MSGR_RE = /kakao|카카오|whatsapp|weixin|wechat|위챗|telegram|slack|discord/i;
@@ -1395,7 +1451,8 @@ function _visionItemValue(it) {
   if (it.trigger === 'keyboard_flush' && v > 0) v += 1;
   return v;
 }
-const _visionLastSpooled = new Map(); // userId → { key, at }
+const _visionLastSpooled = new BoundedMap({ maxEntries: 500, ttlMs: 60 * 60 * 1000 }); // userId → { key, at }
+_memBounds.registerCache('visionLastSpooled', () => _visionLastSpooled.size, (now) => _visionLastSpooled.prune(now));
 function _visionSpoolEvicted(it) {
   try {
     if (!it || !it.imageBase64 || !it.userId || it.userId === 'unknown') return;
@@ -1443,8 +1500,21 @@ function _visionQueueTake(n) {
 // ★보존 15분(2026-07-09): 캡처는 클릭 순간 즉시 큐잉되는데 그 클릭을 담은 keyboard.chunk는
 // 나중에 flush돼 도착함(캡처가 클릭보다 먼저 옴). 그래서 클릭 첨부는 push가 아니라 워커가 큐를
 // 가져가는 fetch 시점(/api/vision/queue)에 함 — 그땐 클릭이 다 도착해 있음. 버퍼는 그때까지 보존.
-if (!global._recentClicksByUser) global._recentClicksByUser = new Map(); // userId → [{t,x,y,app,win}] (최근 15분·최대 300개)
 const _CLICK_RETAIN_MS = 15 * 60 * 1000;
+if (!global._recentClicksByUser || !(global._recentClicksByUser instanceof BoundedMap)) {
+  global._recentClicksByUser = new BoundedMap({ maxEntries: 100, ttlMs: _CLICK_RETAIN_MS, slidingTtl: true }); // userId → [{t,x,y,app,win}] (최근 15분·최대 300개)
+}
+_memBounds.registerCache('recentClicksUsers', () => global._recentClicksByUser.size, (now) => {
+  const cutoff = now - _CLICK_RETAIN_MS;
+  let removed = 0;
+  for (const [uid, arr] of global._recentClicksByUser) {
+    if (!Array.isArray(arr)) { global._recentClicksByUser.delete(uid); removed++; continue; }
+    const kept = arr.filter(p => (p.t || 0) >= cutoff).slice(-300);
+    if (kept.length === 0) { global._recentClicksByUser.delete(uid); removed++; }
+    else if (kept.length !== arr.length) { global._recentClicksByUser.set(uid, kept); removed += arr.length - kept.length; }
+  }
+  return removed + global._recentClicksByUser.prune(now);
+});
 function _pushRecentClicks(uid, positions) {
   if (!uid || !Array.isArray(positions) || !positions.length) return;
   const arr = global._recentClicksByUser.get(uid) || [];
@@ -1460,26 +1530,34 @@ function _clicksForCapture(uid, captureTsMs) {
   return arr.filter(p => (p.t || 0) >= lo && (p.t || 0) <= hi).slice(-8);
 }
 
-// 힙 압력 모니터링 (460MB 힙 기준 — Railway Hobby 512MB 내 안정 운영)
+_memBounds.registerCache(
+  'daemonCommandHosts',
+  () => (global._daemonCommands ? Object.keys(global._daemonCommands).length : 0),
+  (now) => _memBounds.trimDaemonCommands(global._daemonCommands, { maxHosts: 100, maxPerHost: 25, maxAgeMs: 6 * 60 * 60 * 1000, now })
+);
+_memBounds.startPeriodicPrune(120000); // 2분마다 모든 바운디드 캐시 TTL 정리
+
+// 힙 압력 모니터링 (V8 설정 한도 기반 — 기본 1536MB 대응)
 let _heapPressure = false;
 setInterval(() => {
   const heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
-  _heapPressure = heapMB > 500;  // 768MB 힙 기준 — 500MB 이상 압박
-  if (heapMB > 550) {
-    console.warn(`[heap] 압력 감지: ${Math.round(heapMB)}MB — GC 강제 실행`);
+  const oldSpaceMB = _memBounds.resolveConfiguredOldSpaceMB() || 1536;
+  const warnMB = Math.min(Math.round(oldSpaceMB * 0.65), 1000);
+  const critMB = Math.min(Math.round(oldSpaceMB * 0.80), 1200);
+  _heapPressure = heapMB > warnMB;
+  if (heapMB > warnMB) {
+    console.warn(`[heap] 압력 감지: ${Math.round(heapMB)}MB / ${oldSpaceMB}MB — 만료 캐시 정리 및 GC 실행`);
+    _memBounds.pruneAll();
     if (global.gc) global.gc();
   }
-  if (heapMB > 650) {
-    console.error(`[heap] 위험: ${Math.round(heapMB)}MB — 캐시 정리 후 GC`);
-    // 오래된 daemon commands 정리
+  if (heapMB > critMB) {
+    console.error(`[heap] 위험: ${Math.round(heapMB)}MB / ${oldSpaceMB}MB — 캐시 정리 후 GC`);
     if (global._daemonCommands) {
-      Object.keys(global._daemonCommands).forEach(k => {
-        if (global._daemonCommands[k].length > 10) global._daemonCommands[k] = global._daemonCommands[k].slice(-5);
-      });
+      _memBounds.trimDaemonCommands(global._daemonCommands, { maxHosts: 50, maxPerHost: 5 });
     }
     if (global.gc) global.gc();
   }
-}, 30000);
+}, 30000).unref();
 
 // ─── 학습 분석 API ──────────────────────────────────────────────────────────
 const workLearner = (() => { try { return require('./src/work-learner'); } catch { return null; } })();
@@ -1652,12 +1730,15 @@ app.get('/api/admin/kakao-intel', async (req, res) => {
     const hours = Math.min(parseInt(req.query.hours) || 720, 2160);
     // [2026-07-31] 캐시 — kakao.intel 5000건 집계가 무거워(>100s) 관리자뷰 502/타임아웃. 5분 인메모리 TTL.
     // (프리컴퓨트를 events 영속으로 시도했으나 events 테이블 되읽기가 더 느려 롤백 — 단순 캐시가 정답.)
-    if (!global._kiCache) global._kiCache = new Map();
+    if (!global._kiCache || !(global._kiCache instanceof BoundedMap)) {
+      global._kiCache = new BoundedMap({ maxEntries: 8, ttlMs: 300000 });
+      _memBounds.registerCache('kakaoIntelCache', () => global._kiCache.size, (now) => global._kiCache.prune(now));
+    }
     const _kiKey = `ki|${hours}`;
     const _kiHit = global._kiCache.get(_kiKey);
     if (_kiHit && Date.now() - _kiHit.ts < 300000) return res.json(_kiHit.data);
     const _kiOrig = res.json.bind(res);
-    res.json = (obj) => { if (obj && !obj.error) { global._kiCache.set(_kiKey, { ts: Date.now(), data: obj }); if (global._kiCache.size > 40) global._kiCache.delete(global._kiCache.keys().next().value); } return _kiOrig(obj); };
+    res.json = (obj) => { if (obj && !obj.error) { global._kiCache.set(_kiKey, { ts: Date.now(), data: obj }); } return _kiOrig(obj); };
     const { rows } = await pool.query(
       `SELECT data_json, timestamp FROM events WHERE type='kakao.intel'
         AND timestamp::timestamptz > NOW() - ($1 || ' hours')::interval
@@ -4200,7 +4281,10 @@ app.post('/api/hook', async (req, res) => {
     try {
       const _pgPool = dbModule.getDb ? dbModule.getDb() : null;
       if (_pgPool && process.env.DATABASE_URL) {
-        if (!global._hostUserCache) global._hostUserCache = new Map();
+        if (!global._hostUserCache || !(global._hostUserCache instanceof BoundedMap)) {
+          global._hostUserCache = new BoundedMap({ maxEntries: 500, ttlMs: 30 * 60 * 1000 });
+          _memBounds.registerCache('hostUserCache', () => global._hostUserCache.size, (now) => global._hostUserCache.prune(now));
+        }
         const hosts = [...new Set(events
           .filter(e => (e.type === 'screen.analyzed' || e.type === 'screen.skipped') && e.data && e.data.hostname)
           .map(e => String(e.data.hostname).toLowerCase()))];
@@ -4556,7 +4640,10 @@ app.post('/api/hook', async (req, res) => {
 
     // ── 활동 자동 분류 디바운스 (userId당 5분 쿨다운) ──────────────────────
     if (_isPg && hookUserId && hookUserId !== 'local') {
-      if (!global._classifyDebounce) global._classifyDebounce = new Map();
+      if (!global._classifyDebounce || !(global._classifyDebounce instanceof BoundedMap)) {
+        global._classifyDebounce = new BoundedMap({ maxEntries: 500, ttlMs: 15 * 60 * 1000 });
+        _memBounds.registerCache('classifyDebounce', () => global._classifyDebounce.size, (now) => global._classifyDebounce.prune(now));
+      }
       const _lastClassify = global._classifyDebounce.get(hookUserId) || 0;
       if (Date.now() - _lastClassify > 5 * 60 * 1000) {
         global._classifyDebounce.set(hookUserId, Date.now());
@@ -4601,7 +4688,10 @@ app.post('/api/hook', async (req, res) => {
           // hostname 이 있는 tracker_pings 는 SQLite authDb(아래 upsert 대상)뿐 — PG tracker_pings 는 (user_id,last_ping)만 있어
           // 예전 PG 조회는 hook 마다 "column hostname does not exist" 에러(초당 수 건)였다. 같은 PC 충돌 기록은 6시간에 1번만.
           const _authDbPing = require('./src/auth').getDb();
-          if (!global._pcConflictSeen) global._pcConflictSeen = new Map();
+          if (!global._pcConflictSeen || !(global._pcConflictSeen instanceof BoundedMap)) {
+            global._pcConflictSeen = new BoundedMap({ maxEntries: 500, ttlMs: 6 * 60 * 60 * 1000 });
+            _memBounds.registerCache('pcConflictSeen', () => global._pcConflictSeen.size, (now) => global._pcConflictSeen.prune(now));
+          }
           const _lastConflict = global._pcConflictSeen.get(hookHostname) || 0;
           if (_authDbPing?.prepare && Date.now() - _lastConflict > 6 * 60 * 60 * 1000) {
             const _prevPing = _authDbPing.prepare(
@@ -4749,6 +4839,9 @@ app.get('/health', (req, res) => {
       sessions:  stats.sessionCount,
       channels:  channelClients.size,
       clients:   wss.clients.size,
+      memory:    _memBounds.getMemoryDiagnostics({
+        heapPressure: _heapPressure || (memMgr && typeof memMgr.isUnderPressure === 'function' ? memMgr.isUnderPressure() : false),
+      }),
       timestamp: new Date().toISOString(),
     });
   } catch (e) {
@@ -10469,7 +10562,8 @@ async function startServer() {
   // ── Daemon Watchdog: 5분마다 heartbeat 스캔, silent 데몬 자동 재시작 ──────
   // silent > 10분: 해당 hostname에 restart 명령 자동 등록 (1회만, 후속 복구 대기)
   // state = 'degraded' (모듈 1개 이상 죽음): 로그만 (자동 개입 안 함 — 재시작이 답이 아닐 수 있음)
-  const _watchdogRecentlyKicked = new Map(); // hostname → last kick ts
+  const _watchdogRecentlyKicked = new BoundedMap({ maxEntries: 500, ttlMs: 60 * 60 * 1000 }); // hostname → last kick ts
+  _memBounds.registerCache('watchdogKicked', () => _watchdogRecentlyKicked.size, (now) => _watchdogRecentlyKicked.prune(now));
   const _WATCHDOG_KICK_COOLDOWN_MS = 30 * 60 * 1000; // 같은 호스트는 30분에 1회만 kick
   setInterval(async () => {
     try {

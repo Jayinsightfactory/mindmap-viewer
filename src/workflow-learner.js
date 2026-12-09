@@ -68,6 +68,8 @@ const ACTIONS_PATH = path.join(os.homedir(), '.orbit', 'action-log.jsonl');
 let _workflows = { sequences: [], patterns: [], templates: [] };
 let _currentSequence = null;
 let _actionBuffer = [];
+const _ACTION_BUFFER_MAX = 2000;
+let _actionCounter = 0;
 
 // ── 앱 세션 추적 (앱별 사용 시간 계산) ──
 let _appSessions = {};  // { appName: { startTs, totalMs, switchCount } }
@@ -112,6 +114,10 @@ function recordAction(action) {
   };
 
   _actionBuffer.push(entry);
+  _actionCounter++;
+  if (_actionBuffer.length > _ACTION_BUFFER_MAX) {
+    _actionBuffer = _actionBuffer.slice(-_ACTION_BUFFER_MAX);
+  }
 
   // JSONL로 영구 기록 (원본 데이터)
   try {
@@ -145,7 +151,7 @@ function recordAction(action) {
   }
 
   // 100개 행동마다 패턴 분석
-  if (_actionBuffer.length % 100 === 0) {
+  if (_actionCounter % 100 === 0) {
     _analyzePatterns();
   }
 }

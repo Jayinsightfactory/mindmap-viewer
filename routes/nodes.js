@@ -10,8 +10,10 @@ const multiLevelSystem = require('../src/multilevel-node-system');
 module.exports = function createNodesRouter({ getDb }) {
   const router = Router();
 
-  // 세션별 현재 드릴 레벨 추적
-  const sessionState = new Map();
+  // 세션별 현재 드릴 레벨 추적 (LRU 500건 + 2시간 TTL)
+  const { BoundedMap, registerCache } = require('../src/memory-bounds');
+  const sessionState = new BoundedMap({ maxEntries: 500, ttlMs: 2 * 60 * 60 * 1000, slidingTtl: true });
+  registerCache('nodeSessions', () => sessionState.size, (now) => sessionState.prune(now));
 
   /**
    * GET /api/nodes/structure
