@@ -14,6 +14,7 @@
 
 const { HEAP_LIMIT_MB } = require('../config/environment');
 const logger = require('../src/logger');
+const { pruneAll } = require('../src/memory-bounds');
 
 let _heapPressure = false;
 let _monitorInterval = null;
@@ -42,12 +43,14 @@ function startMonitoring() {
       logger.info(`메모리: heap=${heapMB}MB rss=${rssMB}MB pressure=${_heapPressure}`);
     }
   }, 30000);
+  if (typeof _monitorInterval.unref === 'function') _monitorInterval.unref();
 }
 
 /**
  * 긴급 메모리 해제: 글로벌 큐/캐시 초기화 + GC 요청
  */
 function _emergencyRelease() {
+  try { pruneAll(); } catch {}
   if (global._visionImageQueue) global._visionImageQueue.length = 0;
   if (global._analysisQueue)    global._analysisQueue.length = 0;
   if (global._daemonCommands) {

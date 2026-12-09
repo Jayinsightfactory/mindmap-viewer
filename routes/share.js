@@ -18,11 +18,33 @@
 
 const express = require('express');
 const crypto  = require('crypto');
+const { BoundedMap, registerCache } = require('../src/memory-bounds');
 
-// ─── 인메모리 공유 스토어 ─────────────────────────────────────────────────────
-const shareStore    = new Map();  // shareId → shareEntry
-const likeStore     = new Map();  // shareId → Set<ip>
-const commentStore  = new Map();  // shareId → comment[]
+// ─── 인메모리 공유 스토어 (LRU 500건 상한 + 만료 정리) ────────────────────────
+const _SHARE_MAX_ENTRIES = 500;
+const _SHARE_MAX_LIKERS = 1000;
+const _SHARE_MAX_COMMENTS = 200;
+const shareStore    = new BoundedMap({
+  maxEntries: _SHARE_MAX_ENTRIES,
+  onEvict: (shareId) => {
+    likeStore.delete(shareId);
+    commentStore.delete(shareId);
+  },
+});  // shareId → shareEntry
+const likeStore     = new BoundedMap({ maxEntries: _SHARE_MAX_ENTRIES });  // shareId → Set<ip>
+const commentStore  = new BoundedMap({ maxEntries: _SHARE_MAX_ENTRIES });  // shareId → comment[]
+registerCache('shareStore', () => shareStore.size, (now) => {
+  let removed = 0;
+  for (const [sid, entry] of shareStore) {
+    if (entry && entry.expiresAt && new Date(entry.expiresAt).getTime() <= now) {
+      shareStore.delete(sid);
+      likeStore.delete(sid);
+      commentStore.delete(sid);
+      removed++;
+    }
+  }
+  return removed + shareStore.prune(now) + likeStore.prune(now) + commentStore.prune(now);
+});
 
 // ─── 공유 ID 생성 ─────────────────────────────────────────────────────────────
 function generateShareId() {
@@ -242,6 +264,9 @@ function createShareRouter({ getAllEvents, getSessions, getEventsBySession, inse
       likers.delete(likerIp);
       entry.likes = Math.max(0, entry.likes - 1);
     } else {
+      if (likers.size >= _SHARE_MAX_LIKERS) {
+        likers.delete(likers.keys().next().value);
+      }
       likers.add(likerIp);
       entry.likes++;
     }
@@ -267,6 +292,7 @@ function createShareRouter({ getAllEvents, getSessions, getEventsBySession, inse
 
     const comments = commentStore.get(req.params.shareId) || [];
     comments.push(comment);
+    if (comments.length > _SHARE_MAX_COMMENTS) comments.splice(0, comments.length - _SHARE_MAX_COMMENTS);
     commentStore.set(req.params.shareId, comments);
     res.json({ success: true, comment });
   });

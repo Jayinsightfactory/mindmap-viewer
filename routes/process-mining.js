@@ -2850,14 +2850,29 @@ async function _parseServiceAccountJson() {
 }
 
 // ── 구글시트에서 카톡 분석 데이터 읽기 ───────────────────────────────────────
+const { registerCache: _registerPmCache } = require('../src/memory-bounds');
 const KAKAO_SHEET_IDS = resolveKakaoSheetIds();
 const KAKAO_SHEET_ID = KAKAO_SHEET_IDS[0];
+const _KAKAO_SHEET_TTL_MS = 300000;
 let _kakaoSheetCache = null;
 let _kakaoSheetCacheTs = 0;
+_registerPmCache(
+  'kakaoSheetRows',
+  () => (Array.isArray(_kakaoSheetCache) ? _kakaoSheetCache.length : 0),
+  (now) => {
+    if (_kakaoSheetCache && now - _kakaoSheetCacheTs >= _KAKAO_SHEET_TTL_MS) {
+      const n = Array.isArray(_kakaoSheetCache) ? _kakaoSheetCache.length : 1;
+      _kakaoSheetCache = null;
+      _kakaoSheetCacheTs = 0;
+      return n;
+    }
+    return 0;
+  }
+);
 
 async function _fetchKakaoSheetData() {
   // 5분 캐시
-  if (_kakaoSheetCache && Date.now() - _kakaoSheetCacheTs < 300000) return _kakaoSheetCache;
+  if (_kakaoSheetCache && Date.now() - _kakaoSheetCacheTs < _KAKAO_SHEET_TTL_MS) return _kakaoSheetCache;
 
   const https = require('https');
   const crypto = require('crypto');

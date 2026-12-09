@@ -13,13 +13,18 @@
 
 const crypto = require('crypto');
 
-// ── 패턴 누적 저장소 ──────────────────────────────────────────────────────────
-// { clientId → { patternKey → PatternEntry } }
-const _patternStore = new Map();
+// ── 패턴 누적 저장소 (LRU 상한 적용) ─────────────────────────────────────────
+// { clientId → BoundedMap<patternKey, PatternEntry> }
+const { BoundedMap, registerCache } = require('./memory-bounds');
+const _MAX_CLIENTS = 500;
+const _MAX_PATTERNS_PER_CLIENT = 200;
+const _MAX_FILENAMES_PER_PATTERN = 50;
+const _patternStore = new BoundedMap({ maxEntries: _MAX_CLIENTS, ttlMs: 24 * 60 * 60 * 1000, slidingTtl: true });
 
-// ── 제안 저장소 ────────────────────────────────────────────────────────────────
+// ── 제안 저장소 (LRU 상한 적용) ──────────────────────────────────────────────
 // { clientId → [SkillSuggestion] }
-const _suggestionStore = new Map();
+const _suggestionStore = new BoundedMap({ maxEntries: _MAX_CLIENTS, ttlMs: 24 * 60 * 60 * 1000, slidingTtl: true });
+registerCache('dualSkillClients', () => _patternStore.size, (now) => _patternStore.prune(now) + _suggestionStore.prune(now));
 
 // 패턴이 N번 반복되면 제안 생성
 const PATTERN_THRESHOLD = 3;
@@ -125,7 +130,7 @@ function accumulatePattern(insight, dualResult) {
   if (!clientId || confidence < MIN_CONFIDENCE) return null;
 
   // 클라이언트 패턴 맵 초기화
-  if (!_patternStore.has(clientId)) _patternStore.set(clientId, new Map());
+  if (!_patternStore.has(clientId)) _patternStore.set(clientId, new BoundedMap({ maxEntries: _MAX_PATTERNS_PER_CLIENT }));
   const clientPatterns = _patternStore.get(clientId);
 
   const key = makePatternKey(category, ext, activityType);
@@ -146,7 +151,7 @@ function accumulatePattern(insight, dualResult) {
   entry.count++;
   entry.totalConfidence += confidence;
   entry.lastSeen = Date.now();
-  if (fileName) entry.fileNames.add(fileName);
+  if (fileName && entry.fileNames.size < _MAX_FILENAMES_PER_PATTERN) entry.fileNames.add(fileName);
   if (dualResult.pattern && entry.patterns.length < 5)     entry.patterns.push(dualResult.pattern);
   if (dualResult.suggestion && entry.suggestions.length < 5) entry.suggestions.push(dualResult.suggestion);
 

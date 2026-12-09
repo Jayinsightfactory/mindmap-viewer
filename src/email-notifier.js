@@ -16,9 +16,10 @@ const FROM  = process.env.NOTIFY_EMAIL_USER || process.env.notify_email_user || 
 const TO    = process.env.NOTIFY_EMAIL_TO   || process.env.notify_email_to   || 'dlaww@naver.com';
 const PASS  = process.env.NOTIFY_EMAIL_PASS || process.env.notify_email_pass || '';
 
-// 마지막 발송 시각 추적 (동일 호스트 5분 내 중복 발송 방지)
-const _lastSent = {};  // { hostname: timestamp }
+// 마지막 발송 시각 추적 (동일 호스트 5분 내 중복 발송 방지, LRU+TTL 상한)
+const { BoundedMap, registerCache } = require('./memory-bounds');
 const COOLDOWN_MS = 5 * 60 * 1000;
+const _lastSent = new BoundedMap({ maxEntries: 500, ttlMs: COOLDOWN_MS * 4 });
 
 function createTransporter() {
   if (!nodemailer || !PASS) return null;
@@ -49,8 +50,9 @@ async function sendUpdateEmail(ev) {
 
   // 중복 발송 방지
   const key = `${hostname}-${status}`;
-  if (_lastSent[key] && Date.now() - _lastSent[key] < COOLDOWN_MS) return;
-  _lastSent[key] = Date.now();
+  const prevSent = _lastSent.get(key);
+  if (prevSent && Date.now() - prevSent < COOLDOWN_MS) return;
+  _lastSent.set(key, Date.now());
 
   if (!PASS) {
     console.warn('[email-notifier] NOTIFY_EMAIL_PASS 미설정 — 이메일 발송 건너뜀');
@@ -103,9 +105,10 @@ const ISSUE_META = {
   event_silence:       { label: '이벤트 수집 중단',      severity: '⚠️ 경고', color: '#d97706' },
 };
 
-// 마지막 이슈 이메일 발송 시각 (호스트+이슈 조합, 30분 쿨다운)
-const _issueEmailSent = {};
+// 마지막 이슈 이메일 발송 시각 (호스트+이슈 조합, 30분 쿨다운, LRU+TTL 상한)
 const ISSUE_EMAIL_COOLDOWN = 30 * 60 * 1000;
+const _issueEmailSent = new BoundedMap({ maxEntries: 500, ttlMs: ISSUE_EMAIL_COOLDOWN * 2 });
+registerCache('emailCooldowns', () => _lastSent.size + _issueEmailSent.size, (now) => _lastSent.prune(now) + _issueEmailSent.prune(now));
 
 /**
  * daemon.perf.issue 이벤트를 받아 관리자에게 이슈 알림 발송
@@ -123,8 +126,9 @@ async function sendPerfIssueEmail(ev) {
 
   // 쿨다운: 같은 호스트+이슈 30분 내 중복 발송 방지
   const cooldownKey = `${hostname}:${issueType}`;
-  if (_issueEmailSent[cooldownKey] && Date.now() - _issueEmailSent[cooldownKey] < ISSUE_EMAIL_COOLDOWN) return;
-  _issueEmailSent[cooldownKey] = Date.now();
+  const prevIssueSent = _issueEmailSent.get(cooldownKey);
+  if (prevIssueSent && Date.now() - prevIssueSent < ISSUE_EMAIL_COOLDOWN) return;
+  _issueEmailSent.set(cooldownKey, Date.now());
 
   if (!PASS) return;  // SMTP 미설정 시 무시
 

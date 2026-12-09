@@ -32,12 +32,14 @@
 
 const express = require('express');
 const crypto  = require('crypto');
+const { BoundedMap, registerCache } = require('./memory-bounds');
 
-// ─── 발급된 인증서 저장소 ────────────────────────────────────────────────────
-const certStore = new Map(); // certId → certData
+// ─── 발급된 인증서 저장소 (LRU 2000건 상한) ──────────────────────────────────
+const certStore = new BoundedMap({ maxEntries: 2000 }); // certId → certData
 // [v2.3] 사람 라벨 루프 — 프록시 축(비판·메타/협업 質)을 사람 확인으로 measured 승격.
 // userId → [{ kind:'verify'|'helpful', value:bool, instance, ts }]. 라벨 5개+면 해당 축 실측.
-const labelStore = new Map();
+const labelStore = new BoundedMap({ maxEntries: 2000 });
+registerCache('certStore', () => certStore.size, (now) => certStore.prune(now) + labelStore.prune(now));
 const LABEL_MEASURED_MIN = 5; // 이 개수 이상 라벨이면 프록시→실측
 
 // ─── 등급 정의 ────────────────────────────────────────────────────────────────

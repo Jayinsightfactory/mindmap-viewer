@@ -57,10 +57,13 @@ function createFlowMapRouter(deps = {}) {
   const pool = () => (getPool ? getPool() : null);
 
   // [2026-07-30 #5] 응답 캐시 — /company·/people은 6+개 무거운 조인쿼리(3~4s)라 부하/배포때 502.
-  // 45초 TTL 인메모리 캐시로 반복·동시 요청을 흡수(그래프 캐시 패턴 재사용). 읽기전용이라 신선도 45s면 충분.
-  const _flowCache = new Map(); const FLOW_CACHE_TTL = 45000;
+  // 45초 TTL + LRU 64건 인메모리 캐시 + 주기적 만료 정리로 RSS 누수 차단.
+  const { BoundedMap, registerCache } = require('../src/memory-bounds');
+  const FLOW_CACHE_TTL = 45000;
+  const _flowCache = new BoundedMap({ maxEntries: 64, ttlMs: FLOW_CACHE_TTL });
+  registerCache('flowMapCache', () => _flowCache.size, (now) => _flowCache.prune(now));
   function _fcGet(k) { const v = _flowCache.get(k); if (v && Date.now() - v.ts < FLOW_CACHE_TTL) return v.data; if (v) _flowCache.delete(k); return null; }
-  function _fcSet(k, data) { _flowCache.set(k, { ts: Date.now(), data }); if (_flowCache.size > 200) { const fk = _flowCache.keys().next().value; _flowCache.delete(fk); } }
+  function _fcSet(k, data) { _flowCache.set(k, { ts: Date.now(), data }); }
 
   // T1: 마스터/관리자 토큰은 여전히 전체(?tenant=)로 열람 가능. 일반 로그인 사용자는
   // 실제 workspace_members 소속 회사(=자기 회사)로 강제 스코프(다른 회사 데이터 노출 금지).

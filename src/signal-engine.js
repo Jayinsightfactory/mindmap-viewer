@@ -46,8 +46,16 @@ const STATE = {
 const BURNOUT_THRESHOLD_MS = 30 * 60 * 1000; // 30분
 
 // ─── 세션별 신호 버퍼 ─────────────────────────────────────────────────────────
-// Map<sessionId, SignalBuffer>
-const _buffers = new Map();
+// Map<sessionId, SignalBuffer> (LRU + 4시간 TTL 상한)
+const { BoundedMap, registerCache } = require('./memory-bounds');
+const _SIGNAL_MAX_SESSIONS = 500;
+const _SIGNAL_TTL_MS = 4 * 60 * 60 * 1000;
+const _buffers = new BoundedMap({
+  maxEntries: _SIGNAL_MAX_SESSIONS,
+  ttlMs: _SIGNAL_TTL_MS,
+  slidingTtl: true,
+  onEvict: (sid) => { _blockedSince.delete(sid); },
+});
 
 // ─── DB 초기화 ────────────────────────────────────────────────────────────────
 
@@ -253,7 +261,8 @@ function classifyVector(v) {
 
 // ─── 번아웃 추적 ──────────────────────────────────────────────────────────────
 // Map<sessionId, { since: number }> — BLOCKED 시작 시각
-const _blockedSince = new Map();
+const _blockedSince = new BoundedMap({ maxEntries: _SIGNAL_MAX_SESSIONS, ttlMs: _SIGNAL_TTL_MS });
+registerCache('signalBuffers', () => _buffers.size, (now) => _buffers.prune(now) + _blockedSince.prune(now));
 
 // ─── 공개 API ─────────────────────────────────────────────────────────────────
 
