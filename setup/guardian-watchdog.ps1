@@ -1,4 +1,4 @@
-# Orbit Guardian Watchdog — generated to %USERPROFILE%\.orbit\watchdog.ps1
+﻿# Orbit Guardian Watchdog — generated to %USERPROFILE%\.orbit\watchdog.ps1
 # Placeholder __ORBIT_REMOTE__ replaced at install time.
 # Role: immortal supervisor — polls server commands, restarts Worker (personal-agent) only.
 # NEVER spawns install.ps1 / install-open.ps1 (kills Guardian + Worker together).
@@ -103,35 +103,128 @@ function Guardian-GitSync {
   }
 }
 
-function Guardian-EnsureStartDaemon {
-  $me = $PID
-  $sd = Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.ProcessId -ne $me -and $_.CommandLine -like '*start-daemon.ps1*'
+# >>> guardian-start-plan (순수 판정 함수 — tests/unit/session0-guard.test.js 가 이 구간만 떼어 시험한다)
+# [2026-12-10] 세션 0 재발 방지. DESKTOP-L0C2IOT: 감시 서비스(NSSM LocalSystem, 세션 0)가 아래 예비 Start-Process 로
+#   start-daemon 반복기를 세션 0 에 띄움 → 12-02 부터 키보드 0건·캡처 빈 화면·유휴=부팅경과(28일).
+#   세션 0 반복기가 하나라도 있으면 (1) 예전 검사가 "이미 떠 있음"으로 끝내고 (2) OrbitDaemon 작업으로 띄운
+#   사용자 세션 반복기도 start-daemon.ps1 중복 검사에 걸려 바로 exit 0 → 세션 0 사본이 영구히 남았다.
+# 예비 Start-Process 는 06-09(6d35757 Guardian/Worker 분리) 부터 있던 "불사 감시기" 안전장치이고,
+#   11-09(#47) 에 "로그인 중이면 작업 우선, 실패하면 기존 방식 폴백"으로 좁혔다. 그 폴백이 SYSTEM 에서 돌면 세션 0 이 된다.
+# 규칙:
+#   - 사용자 세션 반복기가 있으면 그대로(세션 0 사본이 같이 있고 감시기가 세션 0 이면 세션 0 사본만 PID 로 내림).
+#   - 감시기가 세션 0(SYSTEM) + 로그인 사용자 있음 → 세션 0 사본을 PID 로 내리고 OrbitDaemon 작업으로만 띄운다.
+#     작업이 실패해도 Start-Process 하지 않는다(사용자 세션의 OrbitWatchdog 작업·HKCU Run 이 사용자 세션에서 띄움, 2분 뒤 재시도).
+#   - 감시기가 세션 0 + 로그인 사용자 없음(부팅 직후) → 원래 안전장치대로 Start-Process(명령 수신·heartbeat 유지).
+#     로그인하면 다음 주기(2분)에 위 규칙으로 사용자 세션 사본과 교체된다.
+#   - 감시기가 사용자 세션(OrbitWatchdog 작업)에서 돎 → 기존대로 작업 먼저, 실패 시 Start-Process(같은 사용자 세션).
+function Get-GuardianStartPlan {
+  param(
+    [bool]$GuardianIsSession0,
+    [bool]$UserLoggedOn,
+    [int[]]$LoopSessions = @(),
+    [int[]]$WorkerSessions = @()
+  )
+  $s0Loops   = @($LoopSessions   | Where-Object { $_ -eq 0 }).Count
+  $userLoops = @($LoopSessions   | Where-Object { $_ -ne 0 }).Count
+  $s0Workers = @($WorkerSessions | Where-Object { $_ -eq 0 }).Count
+  $stopS0 = [bool]($GuardianIsSession0 -and $UserLoggedOn -and (($s0Loops + $s0Workers) -gt 0))
+  $action = 'none'
+  if ($userLoops -gt 0) {
+    $action = 'none'
+  } elseif (($s0Loops -gt 0) -and (-not $stopS0)) {
+    $action = 'none'
+  } elseif ($GuardianIsSession0 -and $UserLoggedOn) {
+    $action = 'task-only'
+  } elseif ($GuardianIsSession0) {
+    $action = 'spawn'
+  } else {
+    $action = 'task-then-spawn'
   }
-  if ($sd) { return $true }
+  return [pscustomobject]@{ Action = $action; StopSession0 = $stopS0 }
+}
+# <<< guardian-start-plan
+
+function Guardian-UserLoggedOn {
+  # 콘솔 사용자(Win32_ComputerSystem.UserName) 또는 세션 1 이상의 explorer.exe(원격 접속 포함)
+  try { if ((Get-CimInstance Win32_ComputerSystem -EA Stop).UserName) { return $true } } catch {}
+  try {
+    $ex = Get-WmiObject Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 }
+    if ($ex) { return $true }
+  } catch {}
+  return $false
+}
+
+function Guardian-FindLoops {
+  $me = $PID
+  @(Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessId -ne $me -and $_.CommandLine -like '*start-daemon.ps1*'
+  })
+}
+
+function Guardian-FindWorkers {
+  @(Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -like '*personal-agent*'
+  })
+}
+
+function Guardian-EnsureStartDaemon {
   if (-not (Test-Path $startDaemon)) {
     Log-Wd 'start-daemon.ps1 missing'
     return $false
   }
-  # [2026-11-09] 사용자가 로그인해 있으면 사용자 세션 작업(OrbitDaemon)으로 띄운다.
-  # 여기서 직접 띄우면 SYSTEM·세션0 으로 떠서 캡처가 빈 화면(3KB)이 되고 사용자 python 도 못 찾는다(강명훈 PC).
-  $loggedOn = $false
-  try { $loggedOn = [bool](Get-CimInstance Win32_ComputerSystem -EA Stop).UserName } catch {}
-  if ($loggedOn) {
-    schtasks /run /tn OrbitDaemon 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
-      Start-Sleep 20  # 작업이 실제로 start-daemon 을 띄웠는지 확인, 안 떴으면 아래 기존 방식으로
-      $up = Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -like '*start-daemon.ps1*' }
-      if ($up) { Log-Wd 'start-daemon via OrbitDaemon task (user session)'; return $true }
-      Log-Wd 'OrbitDaemon task did not start daemon — fallback'
+  $guardS0 = $false
+  try { $guardS0 = ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) } catch {}
+  $loggedOn = Guardian-UserLoggedOn
+  $loops = Guardian-FindLoops
+  $workers = Guardian-FindWorkers
+  $plan = Get-GuardianStartPlan -GuardianIsSession0 $guardS0 -UserLoggedOn $loggedOn `
+    -LoopSessions @($loops | ForEach-Object { [int]$_.SessionId }) `
+    -WorkerSessions @($workers | ForEach-Object { [int]$_.SessionId })
+
+  if ($plan.StopSession0) {
+    # 광역 종료 금지 — 세션 0 의 start-daemon 반복기 먼저(재기동 막기), 그 다음 세션 0 personal-agent 만 PID 로
+    $stopped = @()
+    foreach ($p in @($loops | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $stopped += "loop:$($p.ProcessId)" }
+    foreach ($p in @($workers | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $stopped += "node:$($p.ProcessId)" }
+    Log-Wd "session0 copy stopped (user logged on): $($stopped -join ',')"
+    Guardian-Report 'guardian-session0-replaced' ("stopped " + ($stopped -join ','))
+  }
+
+  switch ($plan.Action) {
+    'none' { return $true }
+    'spawn' {
+      # 로그인 전(부팅 직후) — 원래 안전장치. 로그인하면 다음 주기에 사용자 세션 사본으로 교체된다.
+      Start-Process powershell.exe -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden', '-File', "`"$startDaemon`""
+      ) -WindowStyle Hidden
+      Log-Wd 'start-daemon.ps1 spawned (no user logged on; session0 until logon)'
+      return $true
+    }
+    default {
+      # 'task-only'(감시기=SYSTEM, 사용자 로그인) / 'task-then-spawn'(감시기=사용자 세션)
+      schtasks /run /tn OrbitDaemon 2>$null | Out-Null
+      $taskRc = $LASTEXITCODE
+      if ($taskRc -eq 0) {
+        Start-Sleep 20  # 작업이 실제로 사용자 세션에 start-daemon 을 띄웠는지 확인
+        $up = @(Guardian-FindLoops | Where-Object { $_.SessionId -ne 0 })
+        if ($up.Count -gt 0) { Log-Wd 'start-daemon via OrbitDaemon task (user session)'; return $true }
+      }
+      if ($plan.Action -eq 'task-only') {
+        # 여기서 직접 띄우면 세션 0 으로 뜬다 — 하지 않고 다음 주기(2분)·사용자 세션 OrbitWatchdog 작업에 맡긴다
+        Log-Wd "OrbitDaemon task did not start daemon (rc=$taskRc) - no session0 fallback, retry next cycle"
+        Guardian-Report 'guardian-session0-task-fail' "OrbitDaemon task rc=$taskRc; session0 fallback skipped"
+        return $false
+      }
+      Log-Wd 'OrbitDaemon task did not start daemon - fallback (user-session guardian)'
+      Start-Process powershell.exe -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden', '-File', "`"$startDaemon`""
+      ) -WindowStyle Hidden
+      Log-Wd 'start-daemon.ps1 spawned'
+      return $true
     }
   }
-  Start-Process powershell.exe -ArgumentList @(
-    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-WindowStyle', 'Hidden', '-File', "`"$startDaemon`""
-  ) -WindowStyle Hidden
-  Log-Wd 'start-daemon.ps1 spawned'
-  return $true
 }
 
 function Guardian-RestartWorker {
@@ -292,5 +385,14 @@ if (-not $alive) {
 } else {
   # 살아있음 — 카운터 리셋 + 라이프라인 생존신호
   try { Set-Content -Path $deadFlag -Value 0 -ErrorAction SilentlyContinue } catch {}
+  # [2026-12-10] 살아 있어도 세션 0 사본이면 직원 화면을 못 본다(DESKTOP-L0C2IOT). 감시기가 SYSTEM(세션 0)이고
+  #   세션 0 반복기·워커가 있으며 사용자가 로그인해 있을 때만 교체를 시도한다(정상 PC 는 세션 0 사본이 없어 아무 동작 없음).
+  try {
+    $wdS0 = ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0)
+    if ($wdS0) {
+      $s0Copies = @(Guardian-FindLoops | Where-Object { $_.SessionId -eq 0 }) + @(Guardian-FindWorkers | Where-Object { $_.SessionId -eq 0 })
+      if ($s0Copies.Count -gt 0 -and (Guardian-UserLoggedOn)) { Guardian-EnsureStartDaemon | Out-Null }
+    }
+  } catch { Log-Wd "session0 sweep error: $_" }
   Guardian-Report 'guardian-alive' 'lifeline ok'
 }

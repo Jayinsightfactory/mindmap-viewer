@@ -1410,6 +1410,7 @@ let _fbLastFgChangeAt = 0;
 let _fbLastTimerAt = 0;
 let _fbIdleMs = null;             // GetLastInputInfo 결과 (null=미측정/실패)
 let _fbIdleDisabled = false;
+let _fbIdleInvalid = null;        // [2026-12-10] 유휴값 무효 판정 기록 { reason, rawIdleMs, uptimeMs, at } (null=정상/미측정)
 let _fbStats = { appchange: 0, timer: 0, bankSkip: 0, active: false };
 let _fbCaptureFn = (t) => capture(t); // 테스트에서 교체 가능
 
@@ -1446,9 +1447,22 @@ function _refreshIdleMs() {
   if (!ws || !ws.isAvailable || !ws.isAvailable()) return;
   Promise.resolve(ws.exec(PS_FG_IDLE, 15000)).then(out => {
     const r = _parseFgIdle(out);
-    _fbIdleMs = r.idleMs;
+    _applyIdleSample(r.idleMs, os.uptime() * 1000);
     _fbFg = r.app ? { app: r.app, title: r.title, at: Date.now() } : null;
   }).catch(() => { _fbIdleMs = null; });
+}
+
+// [2026-12-10] 유휴값 무효 판정 — 세션 0(SYSTEM) 에서는 GetLastInputInfo 가 입력을 못 봐서
+//   유휴 = 부팅 후 경과(강명훈 PC 약 28일)가 나오고, 그 값 때문에 늘 'user-idle' 로 캡처를 건너뛰었다.
+//   부팅 경과와 거의 같거나 24시간을 넘는 값은 버리고(null), 그 동안은 유휴로 건너뛰지 않는다. 상태에 남긴다.
+function _applyIdleSample(idleMs, uptimeMs) {
+  if (idleMs == null) { _fbIdleMs = null; _fbIdleInvalid = null; return; }
+  let verdict = { valid: true, reason: null };
+  try { verdict = require('./session-guard').judgeIdleValue(idleMs, uptimeMs); } catch {}
+  if (verdict.valid) { _fbIdleMs = idleMs; _fbIdleInvalid = null; return; }
+  _fbIdleMs = null;
+  _fbIdleInvalid = { reason: verdict.reason, rawIdleMs: idleMs, uptimeMs: Math.round(uptimeMs), at: new Date().toISOString() };
+  _fbStats.idleInvalidCount = (_fbStats.idleInvalidCount || 0) + 1;
 }
 
 function _fallbackTick(nowArg) {
@@ -1490,9 +1504,12 @@ function _fallbackTick(nowArg) {
     return r ? 'fallback-appchange' : null;
   }
 
-  const userActive = (_fbIdleMs != null)
-    ? _fbIdleMs < FALLBACK.activeMs
-    : (now - _fbLastFgChangeAt) < FALLBACK.activeMs;
+  // 유휴값이 무효(세션 0 신호)면 유휴로 건너뛰지 않는다 — 75초 간격 제한은 그대로
+  const userActive = _fbIdleInvalid
+    ? true
+    : (_fbIdleMs != null)
+      ? _fbIdleMs < FALLBACK.activeMs
+      : (now - _fbLastFgChangeAt) < FALLBACK.activeMs;
   if (!userActive) { _fbStats.last = 'user-idle'; return null; }
   if ((now - _fbLastTimerAt) < FALLBACK.timerMs) { _fbStats.last = 'timer-wait'; return null; }
   _lastActiveApp = app;
@@ -1511,18 +1528,20 @@ function _startFallback() {
 }
 function _stopFallback() { if (_fbTimer) { clearInterval(_fbTimer); _fbTimer = null; } }
 function getFallbackStatus() {
-  return { ..._fbStats, lastHookTriggerAt: new Date(_lastHookTriggerAt).toISOString(), idleMs: _fbIdleMs, provider: !!_fgProvider };
+  return { ..._fbStats, lastHookTriggerAt: new Date(_lastHookTriggerAt).toISOString(), idleMs: _fbIdleMs, idleInvalid: _fbIdleInvalid, provider: !!_fgProvider };
 }
 // 테스트 전용
 function _fallbackTestHooks() {
   return {
     tick: _fallbackTick, FALLBACK, BANKING_WINDOW_RE,
     setHookAt: (t) => { _lastHookTriggerAt = t; },
-    setIdleMs: (v) => { _fbIdleMs = v; _fbIdleDisabled = true; },
+    setIdleMs: (v) => { _fbIdleMs = v; _fbIdleInvalid = null; _fbIdleDisabled = true; },
+    applyIdleSample: (v, up) => { _fbIdleDisabled = true; _applyIdleSample(v, up); },
+    getIdleInvalid: () => _fbIdleInvalid,
     parseFgIdle: _parseFgIdle, PS_FG_IDLE,
     setRunning: (v) => { _running = v; },
     setCapture: (fn) => { _fbCaptureFn = fn || ((t) => capture(t)); },
-    reset: () => { _fbFg = null; _fbLastFgKey = ''; _fbLastFgChangeAt = 0; _fbLastTimerAt = 0; _lastCaptureTime = 0; _fbStats = { appchange: 0, timer: 0, bankSkip: 0, active: false }; },
+    reset: () => { _fbIdleInvalid = null; _fbFg = null; _fbLastFgKey = ''; _fbLastFgChangeAt = 0; _fbLastTimerAt = 0; _lastCaptureTime = 0; _fbStats = { appchange: 0, timer: 0, bankSkip: 0, active: false }; },
   };
 }
 
