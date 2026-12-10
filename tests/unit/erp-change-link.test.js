@@ -125,3 +125,13 @@ describe('erp-change-link isExcelFileSave', () => {
     expect(isExcelFileSave({ uia: {} })).toBe(false);
   });
 });
+
+describe('erp-change-link isConfirmScreen', () => {
+  const { isConfirmScreen } = require('../../src/erp-change-link');
+  test('확정·확정 취소·종료는 대조 원천에 이력이 없어 not_covered 대상', () => {
+    for (const s of ['확정', '확정 취소', '확정취소', '종료']) expect(isConfirmScreen(s)).toBe(true);
+  });
+  test('다른 화면은 제외', () => {
+    for (const s of ['신규 주문 등록', '출고 분배', '', null]) expect(isConfirmScreen(s)).toBe(false);
+  });
+});
