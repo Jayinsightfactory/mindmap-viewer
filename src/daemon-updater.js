@@ -239,6 +239,23 @@ function _isIdle() {
   return true;
 }
 
+// -- [2026-12-10] PC 에 쓰는 .ps1 은 반드시 UTF-8 BOM 으로 쓴다.
+//   한글 Windows 의 PowerShell 5.1 은 BOM 없는 파일을 코드페이지 949 로 읽어, 한글 주석 끝 바이트가 줄바꿈을 삼키고
+//   start-daemon.ps1 이 첫 줄도 실행 못 한 채 구문 오류(exit 1)로 죽었다(템플릿 b587070, 10-05 부터). 옛 루프가 내려가면 새 루프가 영영 못 뜬다.
+function _ps1BomBytes(text) {
+  const body = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+  return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body, 'utf8')]);
+}
+function _writePs1Bom(filePath, text) {
+  fs.writeFileSync(filePath, _ps1BomBytes(text));
+}
+// 템플릿(setup/guardian-*.ps1) -> PC 용 바이트. _postUpdate 와 시험이 같은 함수를 쓴다.
+function _renderGuardianScript(templateName, vars = {}) {
+  let text = fs.readFileSync(path.join(ROOT, 'setup', templateName), 'utf8');
+  for (const [k, v] of Object.entries(vars)) text = text.split(k).join(String(v));
+  return _ps1BomBytes(text);
+}
+
 // -- Regenerate bat/ps1 files
 function _regenerateBatFile() {
   if (process.platform !== 'win32') return;
@@ -278,7 +295,7 @@ while ($true) {
   Start-Sleep -Seconds 10
 }`;
     const orbitPs1 = path.join(orbitDir, 'start-daemon.ps1');
-    fs.writeFileSync(orbitPs1, ps1Content, { encoding: 'utf8' });
+    _writePs1Bom(orbitPs1, ps1Content);
 
     // Update Task Scheduler
     try {
@@ -876,9 +893,8 @@ function _postUpdate(step, { pkgChanged } = {}) {
   try {
     const watchdogSrc = path.join(ROOT, 'setup', 'guardian-watchdog.ps1');
     if (fs.existsSync(watchdogSrc)) {
-      const wdContent = fs.readFileSync(watchdogSrc, 'utf8')
-        .replace(/__ORBIT_REMOTE__/g, _serverUrl || CANONICAL_SERVER_URL);
-      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'watchdog.ps1'), wdContent, { encoding: 'utf8' });
+      const wdBytes = _renderGuardianScript('guardian-watchdog.ps1', { __ORBIT_REMOTE__: _serverUrl || CANONICAL_SERVER_URL });
+      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'watchdog.ps1'), wdBytes); // UTF-8 BOM
       console.log('[daemon-updater] watchdog.ps1 updated from template');
     }
   } catch (e) { console.warn('[daemon-updater] watchdog.ps1 update failed:', e.message); }
@@ -887,11 +903,10 @@ function _postUpdate(step, { pkgChanged } = {}) {
   try {
     const sdSrc = path.join(ROOT, 'setup', 'guardian-start-daemon.ps1');
     if (fs.existsSync(sdSrc)) {
-      const sdContent = fs.readFileSync(sdSrc, 'utf8')
-        .replace(/__ORBIT_REMOTE__/g, _serverUrl || CANONICAL_SERVER_URL)
-        .replace(/__ORBIT_DIR__/g, ROOT)
-        .replace(/__NODE_EXE__/g, process.execPath);
-      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'start-daemon.ps1'), sdContent, { encoding: 'utf8' });
+      const sdBytes = _renderGuardianScript('guardian-start-daemon.ps1', {
+        __ORBIT_REMOTE__: _serverUrl || CANONICAL_SERVER_URL, __ORBIT_DIR__: ROOT, __NODE_EXE__: process.execPath,
+      });
+      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'start-daemon.ps1'), sdBytes); // UTF-8 BOM
       console.log('[daemon-updater] start-daemon.ps1 updated from template');
     }
   } catch (e) { console.warn('[daemon-updater] start-daemon.ps1 update failed:', e.message); }
@@ -1261,19 +1276,34 @@ async function _periodicGitCheck() {
 // -- start-daemon.ps1 / watchdog.ps1 의 Add-Content 를 Out-File -Append 로 자동 교체
 // + schtasks를 VBS 래퍼로 변경 (cmd창 깜빡임 제거)
 // (구버전 install.ps1로 설치된 PC 원격 fix)
+// [2026-12-10] 이미 BOM 없이 써진 .ps1 자가 치유 — 내용은 그대로 두고 앞에 BOM 만 붙인다(돌고 있는 루프는 건드리지 않음).
+//   업데이트(_postUpdate) 없이 워커만 다시 뜬 PC 도, 다음 워커 시작 때 고쳐져 다음 루프 기동부터 정상 구문으로 읽힌다.
+function _ensurePs1Bom(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return 'missing';
+    const b = fs.readFileSync(filePath);
+    if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return 'ok';
+    fs.writeFileSync(filePath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), b]));
+    return 'added';
+  } catch { return 'error'; }
+}
+
 function _repairStartDaemonPs1() {
   if (process.platform !== 'win32') return;
   try {
     const orbitDir = path.join(os.homedir(), '.orbit');
     const targets = ['start-daemon.ps1', 'watchdog.ps1'];
     let repaired = 0;
+    for (const t of [...targets, 'watchdog-loop.ps1', 'orbit-code-sync.ps1']) {
+      if (_ensurePs1Bom(path.join(orbitDir, t)) === 'added') { repaired++; console.log(`[daemon-updater] ${t}: UTF-8 BOM 추가(한글 Windows 구문 오류 방지)`); }
+    }
     for (const t of targets) {
       const p = path.join(orbitDir, t);
       if (!fs.existsSync(p)) continue;
       const raw = fs.readFileSync(p, 'utf8');
       if (!raw.includes('Add-Content')) continue;
       const fixed = raw.replace(/Add-Content/g, 'Out-File -Append -Encoding utf8 -FilePath');
-      fs.writeFileSync(p, fixed, 'utf8');
+      _writePs1Bom(p, fixed);
       repaired++;
     }
 
@@ -1314,7 +1344,7 @@ End If
         const sdFixed = sdRaw
           .replace(/^\s*\$env:ORBIT_SAFE_MODE\s*=\s*['"]1['"]\s*\r?\n/gm, '')
           .replace(/\n\s*\$env:ORBIT_SAFE_MODE\s*=\s*['"]1['"]/g, '');
-        fs.writeFileSync(sdPath, sdFixed, 'utf8');
+        _writePs1Bom(sdPath, sdFixed);
         repaired++;
         console.log('[daemon-updater] start-daemon.ps1: ORBIT_SAFE_MODE=1 제거 완료');
       }
@@ -1330,7 +1360,7 @@ End If
       // 단순 패턴도 처리
       wdRaw = wdRaw.replace(/\$smFlag\s*=\s*"[^"]*\.safe-mode"[\s\S]*?catch\s*\{\s*\}\s*\}/g, '');
       if (wdRaw !== wdBefore) {
-        fs.writeFileSync(wdRepairPath, wdRaw, 'utf8');
+        _writePs1Bom(wdRepairPath, wdRaw);
         repaired++;
         console.log('[daemon-updater] watchdog.ps1: .safe-mode 생성 블록 제거 완료');
       }
@@ -1537,4 +1567,7 @@ module.exports = {
   _timingSafeHexEqual,
   _downloadFileWithRedirects,
   _sha256File,
+  _ps1BomBytes,
+  _ensurePs1Bom,
+  _renderGuardianScript,
 };

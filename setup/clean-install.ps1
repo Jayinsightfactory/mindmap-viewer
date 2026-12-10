@@ -391,7 +391,7 @@ while (`$true) {
   Start-Sleep -Seconds 1800
 }
 "@
-[IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, (New-Object System.Text.UTF8Encoding($true)))
 
 $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not (Test-Path $psExe)) { $psExe = 'powershell.exe' }

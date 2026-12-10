@@ -723,6 +723,49 @@ function _getCodeVersion() {
   return _codeVersion;
 }
 
+// ── [2026-12-10] 실행 세션 판정 (세션 0 / SYSTEM 이면 키보드·화면 수집 불가) ─────────────
+// DESKTOP-L0C2IOT: 감시 서비스(LocalSystem)가 띄운 반복기 때문에 데몬이 세션 0 에서 돌아
+//   12-02 부터 키보드 0건 · 캡처 빈 화면이었는데 아무 오류도 올라오지 않았다 → 시작 시 판정해 daemon.error 로 보고.
+// 스스로 종료하지 않는 이유: 세션 0 반복기(start-daemon.ps1)가 10초 뒤 다시 띄워 15초 안 급사가 쌓이면
+//   ①서킷브레이커 10분 정지 ②새 배포 1시간 안이면 last-known-good 롤백·.code-pin 고정 ③감시기 '죽음' 15회 = 자가 재설치
+//   까지 번진다. 살아 있으면 명령 수신·heartbeat 는 계속되고, 세션 0 사본 교체는 감시기(guardian-watchdog)가 맡는다.
+let _runContext = null;
+const SESSION0_REPORT_EVERY_MS = 60 * 60 * 1000; // 세션 0 이 계속되면 1시간마다 다시 보고
+let _session0LastReportAt = 0;
+function _detectRunContext() {
+  let sg = null;
+  try { sg = require(path.join(ROOT, 'src', 'session-guard')); } catch { return Promise.resolve(null); }
+  let username = '';
+  try { username = os.userInfo().username; } catch {}
+  if (process.platform !== 'win32') {
+    _runContext = sg.classifyRunContext({ platform: process.platform, username });
+    return Promise.resolve(_runContext);
+  }
+  return new Promise(resolve => {
+    try {
+      const { execFile } = require('child_process');
+      execFile('tasklist', ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
+        const line = err ? '' : (String(stdout || '').split(/\r?\n/).find(l => l.trim()) || '');
+        _runContext = sg.classifyRunContext({ platform: 'win32', sessionId: sg.parseTasklistSession(line), username });
+        resolve(_runContext);
+      });
+    } catch {
+      _runContext = sg.classifyRunContext({ platform: 'win32', sessionId: null, username });
+      resolve(_runContext);
+    }
+  });
+}
+function _reportSession0IfNeeded() {
+  const rc = _runContext;
+  if (!rc || rc.inputCapable !== false) return;
+  const now = Date.now();
+  if (now - _session0LastReportAt < SESSION0_REPORT_EVERY_MS) return;
+  _session0LastReportAt = now;
+  const msg = `session0: 데몬이 직원 화면 세션 밖(세션 ${rc.sessionId == null ? '?' : rc.sessionId}, SYSTEM=${rc.isSystem})에서 실행 중 — 키보드·화면 캡처·유휴 판정 불가`;
+  console.error('[orbit] ' + msg);
+  _reportError('session0', msg, `reason=${rc.reason}; 감시기가 로그인 사용자의 OrbitDaemon 작업으로 교체해야 함`);
+}
+
 function _emitHeartbeat() {
   try {
     const now = Date.now();
@@ -762,7 +805,10 @@ function _emitHeartbeat() {
       perf: (() => { try { return perfSelfCheck && perfSelfCheck.getStatus ? perfSelfCheck.getStatus() : null; } catch { return null; } })(), // 우리 프로세스 CPU%/RSS/핸들 + 느림판정
       rustCollector: (() => { try { return rustCollectorSidecar && rustCollectorSidecar.getStatus ? rustCollectorSidecar.getStatus() : null; } catch { return null; } })(), // Rust 수집기 카나리 상태(기본 OFF=null)
       codeVersion: _getCodeVersion(), // git HEAD(8) — fleet 코드세대 가시화(누가 최신인지)
+      // [2026-12-10] 세션 번호·SYSTEM 여부만(사용자 이름 미포함). session0=true 면 키보드·캡처 불가 PC
+      runContext: _runContext ? { sessionId: _runContext.sessionId, isSystem: _runContext.isSystem, session0: _runContext.session0, inputCapable: _runContext.inputCapable, reason: _runContext.reason } : null,
     });
+    _reportSession0IfNeeded();
   } catch (e) {
     console.warn('[heartbeat] 전송 실패:', e.message);
   }
@@ -785,6 +831,10 @@ async function main() {
   // 3초 지연으로 mouse-watcher 등 모든 워처의 시작/실패 로그가 캡처됨
   setTimeout(_sendLogSnapshot, 3000);
   setInterval(_sendLogSnapshot, 5 * 60 * 1000);
+
+  // [2026-12-10] 실행 세션 판정 — 비차단, 결과는 첫 heartbeat(30초)부터 실림. 세션 0 이면 즉시 daemon.error.
+  _stage('run-context');
+  _detectRunContext().then(rc => { try { _reportSession0IfNeeded(); } catch {} }).catch(() => {});
 
   // heartbeat: 모든 워처 시작 완료 후 첫 30초 + 이후 60초 주기
   // 워처 초기화 실패도 즉시 보고됨 (getStatus는 모듈 로드 실패 자동 처리)

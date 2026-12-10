@@ -3262,6 +3262,8 @@ app.get('/api/admin/daemon-health', async (req, res) => {
         egress:     data.egress || null,       // 유출 이력 감시 통계 (copy/print/email/webupload/kakao/sent/failed/queued)
         state:    verdict,
         codeVersion: data.codeVersion || null, // git HEAD(8) — 각 PC 코드세대(최신 여부)
+        runContext: data.runContext || null,   // [2026-12-10] 세션 번호·SYSTEM 여부(사용자 이름 없음)
+        session0: !!(data.runContext && data.runContext.inputCapable === false), // 세션 0/SYSTEM = 키보드·캡처 불가
         modules:  data.modules || {},
         heartbeatAt: r.timestamp,
         secondsSinceHeartbeat: sinceHb,
@@ -3276,11 +3278,14 @@ app.get('/api/admin/daemon-health', async (req, res) => {
       if (summary[d.state] !== undefined) summary[d.state]++;
       else summary.unknown++;
     }
+    // [2026-12-10] 세션 0(SYSTEM) 에서 도는 PC 수 — 켜져 있어도 키보드·캡처가 0 이 되는 PC 를 바로 보이게
+    const session0 = daemons.filter(d => d.session0 && d.state !== 'dead').length;
     if (!_dhAdmin) {
-      _dhPublicCache = { ts: Date.now(), body: { ok: true, summary, total: daemons.length, restricted: true } };
+      _dhPublicCache = { ts: Date.now(), body: { ok: true, summary, total: daemons.length, session0, restricted: true } };
       return res.json(_dhPublicCache.body);
     }
-    res.json({ ok: true, summary, total: daemons.length, daemons, provisional, pcLinkCache: _pcLinkCache.getStats() });
+    const session0Hosts = daemons.filter(d => d.session0 && d.state !== 'dead').map(d => ({ hostname: d.hostname, sessionId: d.runContext?.sessionId ?? null, isSystem: !!d.runContext?.isSystem, heartbeatAt: d.heartbeatAt }));
+    res.json({ ok: true, summary, total: daemons.length, session0, session0Hosts, daemons, provisional, pcLinkCache: _pcLinkCache.getStats() });
   } catch (e) {
     console.error('[admin/daemon-health] error:', e.message);
     res.status(500).json({ error: e.message });

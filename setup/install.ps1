@@ -48,7 +48,8 @@ function Write-GuardianScript {
   foreach ($key in $Replace.Keys) {
     $content = $content.Replace([string]$key, [string]$Replace[$key])
   }
-  [System.IO.File]::WriteAllText($OutPath, $content, [System.Text.UTF8Encoding]::new($false))
+  # [2026-12-10] UTF-8 BOM 필수 - BOM 이 없으면 한글 Windows PowerShell 5.1 이 949 로 읽어 구문 오류(start-daemon.ps1 exit 1)
+  [System.IO.File]::WriteAllText($OutPath, $content, [System.Text.UTF8Encoding]::new($true))
   return $true
 }
 
@@ -168,7 +169,7 @@ if (Test-Path $sdExist) {
     $sdTxt = Get-Content $sdExist -Raw -ErrorAction SilentlyContinue
     if ($sdTxt -match "ORBIT_SAFE_MODE\s*=\s*['\`"]1['\`"]") {
       $sdFixed = $sdTxt -replace "(?m)^\s*\`\$env:ORBIT_SAFE_MODE\s*=\s*['\`"]1['\`"]\s*(\r?\n)?", ''
-      [System.IO.File]::WriteAllText($sdExist, $sdFixed, [System.Text.UTF8Encoding]::new($false))
+      [System.IO.File]::WriteAllText($sdExist, $sdFixed, [System.Text.UTF8Encoding]::new($true))
       Write-Host "    start-daemon.ps1: ORBIT_SAFE_MODE=1 제거 완료" -ForegroundColor Green
     }
   } catch {}
@@ -545,7 +546,7 @@ try {
     # [2026-10-21] .code-pin 존중 — 크래시루프 롤백 후 origin/main(=bad)으로 되감지 않는다.
     #   운영자가 수정(origin/main != bad)을 올리면 핀 해제 후 앞으로 당긴다.
     $codeSyncBody = "Set-Location `"$DIR`"; `$b=(git rev-parse HEAD 2>`$null); git fetch origin 2>`$null; `$tgt='origin/main'; `$pf=`"`$env:USERPROFILE\.orbit\.code-pin`"; if (Test-Path `$pf) { try { `$pin=Get-Content `$pf -Raw | ConvertFrom-Json; `$oh=(git rev-parse origin/main 2>`$null); `$oh=`"`$oh`".Trim(); if (`$oh -and `$pin.bad -and (`$oh -ne `$pin.bad)) { Remove-Item `$pf -Force -EA SilentlyContinue } elseif (`$pin.good) { `$tgt=`$pin.good } } catch {} }; git reset --hard `$tgt 2>`$null; `$a=(git rev-parse HEAD 2>`$null); if (`$b -ne `$a -and `$a) { Get-WmiObject Win32_Process -Filter `"Name='node.exe'`" -EA SilentlyContinue | Where-Object { `$_.CommandLine -like '*personal-agent*' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -EA SilentlyContinue }; schtasks /run /tn `"OrbitWatchdog`" 2>`$null | Out-Null }"
-    [System.IO.File]::WriteAllText($codeSyncPs1, $codeSyncBody, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($codeSyncPs1, $codeSyncBody, [System.Text.UTF8Encoding]::new($true))
     if ($launcherExe -and $launcherExe -notlike "VBS:*") {
       $actSync = New-ScheduledTaskAction -Execute $launcherExe -Argument "`"$codeSyncPs1`""
     } elseif ($launcherExe -like "VBS:*") {
@@ -632,7 +633,7 @@ while (`$true) {
   Start-Sleep -Seconds 120
 }
 "@
-  [System.IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, [System.Text.UTF8Encoding]::new($false))
+  [System.IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, [System.Text.UTF8Encoding]::new($true))
   if ($launcherExe -and $launcherExe -notlike "VBS:*") {
     $wdRunCmd = "`"$launcherExe`" `"$wdLoopPath`""
   } elseif ($launcherExe -like "VBS:*") {
