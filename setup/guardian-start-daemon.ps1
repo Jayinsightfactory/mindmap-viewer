@@ -1,4 +1,4 @@
-# Orbit Guardian start-daemon — generated to %USERPROFILE%\.orbit\start-daemon.ps1
+﻿# Orbit Guardian start-daemon — generated to %USERPROFILE%\.orbit\start-daemon.ps1
 # Placeholder __ORBIT_REMOTE__ and __ORBIT_DIR__ replaced at install time.
 # Role: Worker supervisor loop — git sync + spawn personal-agent, auto-restart on exit.
 # Worker (personal-agent) has ORBIT_SKIP_REINSTALL=1 — dangerous commands go to watchdog.
@@ -33,7 +33,7 @@ $dlogPath = "$env:USERPROFILE\.orbit\daemon.log"
 
 # ── 급사 진단 파일 (boot-diag와 쌍) ─────────────────────────────────────────
 # worker-stderr.log : 워커 stdout+stderr 원문(네이티브 abort 메시지가 여기 남는다)
-# crash-moment.log  : 워커 종료코드/수명/마지막 boot-stage → 다음 기동 때 boot-diag가 서버로 업로드
+# crash-moment.log  : 워커 종료코드/수명/마지막 boot-stage → 다음 기동 때 boot-diag가 서버로 업로드 .
 # boot-stage.log    : 워커가 각 init 단계를 동기 flush. 마지막 줄 = 죽은 모듈.
 $stderrLog        = "$env:USERPROFILE\.orbit\worker-stderr.log"
 $crashMoment      = "$env:USERPROFILE\.orbit\crash-moment.log"
@@ -42,8 +42,8 @@ $STDERR_KEEP      = 2000
 $CRASHMOMENT_KEEP = 500
 
 # ── Crash-loop circuit breaker (2026-10-05) ─────────────────────────────────
-# 문제: personal-agent가 시작 직후 네이티브 종료(AV kill / OOM abort / 중복감시)로
-#       죽으면 JS crash-reporter가 못 잡고(스택 없음), 이 루프는 10초 간격으로 영원히
+# 문제: personal-agent가 시작 직후 네이티브 종료(AV kill / OOM abort / 중복감시)로 .
+#       죽으면 JS crash-reporter가 못 잡고(스택 없음), 이 루프는 10초 간격으로 영원히 .
 #       재spawn → CPU만 태움. crash-reporter의 .safe-mode는 "JS crash 3회/1h"만 트리거라
 #       네이티브 종료엔 안 걸린다. 그래서 수퍼바이저 레벨에서 직접 급사 횟수를 센다.
 # 규칙: 시작 후 FAST_EXIT_SEC 미만에 죽는 일이 WINDOW_SEC 안에 MAX_FAST회 연속이면
@@ -67,7 +67,7 @@ $firstFastAt   = $null
 #   - 브레이커가 트립했는데 ①현재 HEAD 가 ROLLBACK_WINDOW_SEC 안에 커밋된 '새 배포'이고
 #     ②그와 다른 good SHA 가 있으면 → git reset --hard good + .code-pin 기록 후 백오프.
 #     (HEAD 가 오래됐으면 코드가 아니라 환경 문제(AV/OOM)이므로 롤백하지 않고 보고만 한다.)
-#   - .code-pin {good,bad} 은 watchdog GitSync·OrbitCodeSync 가 존중한다. origin/main 이
+#   - .code-pin {good,bad} 은 watchdog GitSync·OrbitCodeSync 가 존중한다. origin/main 이 .
 #     bad 와 달라지면(=운영자가 수정 배포) 자동 해제되어 앞으로 당겨진다 → 영구 strand 없음.
 #   - 어느 경우든 crash-moment.log 에 [cause] code=crashloop 을 남겨 다음 기동 때 boot-diag 가
 #     서버로 올린다(+베스트에포트 직접 보고). COM New-Object 없음, 새 창 없음, 재부팅/재설치 아님.
@@ -137,7 +137,7 @@ while ($true) {
   $exitTs = (Get-Date).ToUniversalTime().ToString('o')
   try { "[exit] code=$exitCode ts=$exitTs ranMs=$($ranSec*1000) lastStage=$lastStage" | Out-File -Append -Encoding utf8 -FilePath $crashMoment } catch {}
 
-  # 로그 꼬리만 유지 (무한 성장 방지) — worker-stderr 최근 $STDERR_KEEP 줄, crash-moment 최근 $CRASHMOMENT_KEEP 줄
+  # 로그 꼬리만 유지 (무한 성장 방지) — worker-stderr 최근 $STDERR_KEEP 줄, crash-moment 최근 $CRASHMOMENT_KEEP 줄 .
   try {
     if (Test-Path $stderrLog) {
       $sl = @(Get-Content $stderrLog -ErrorAction SilentlyContinue)
@@ -156,12 +156,12 @@ while ($true) {
     $fastCount++
     $windowSec = [int]((Get-Date) - $firstFastAt).TotalSeconds
     if ($fastCount -ge $MAX_FAST -and $windowSec -le $WINDOW_SEC) {
-      $reason = "native fast-exit x$fastCount in ${windowSec}s (last ran ${ranSec}s) — circuit breaker"
+      $reason = "native fast-exit x$fastCount in ${windowSec}s (last ran ${ranSec}s) - circuit breaker"
       $expiresAt = (Get-Date).ToUniversalTime().AddMilliseconds($BACKOFF_SEC * 1000).ToString('o')
       $payload = '{"ts":"' + (Get-Date).ToUniversalTime().ToString('o') + '","reason":"' + $reason + '","ttlMs":' + ($BACKOFF_SEC * 1000) + ',"expiresAt":"' + $expiresAt + '","source":"start-daemon-breaker"}'
       try { $payload | Out-File -Encoding utf8 -FilePath $safeModePath -Force } catch {}
       "[$ts] CIRCUIT BREAKER: $reason -> back off ${BACKOFF_SEC}s" | Out-File -Append -Encoding utf8 -FilePath $cbLogPath
-      "[$ts] CIRCUIT BREAKER tripped ($reason) — sleeping ${BACKOFF_SEC}s" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
+      "[$ts] CIRCUIT BREAKER tripped ($reason) - sleeping ${BACKOFF_SEC}s" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
 
       # ── last-known-good 롤백 판단 ──────────────────────────────────────────
       $head = Get-GitHead

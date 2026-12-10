@@ -177,7 +177,8 @@ function _ensurePs1() {
   if (_ps1Path && fs.existsSync(_ps1Path)) return _ps1Path;
   fs.mkdirSync(CAPTURE_DIR, { recursive: true });
   _ps1Path = path.join(CAPTURE_DIR, `orbit-sc-${process.pid}.ps1`);
-  fs.writeFileSync(_ps1Path, _PS1_CONTENT, 'utf8');
+  // [2026-12-10] UTF-8 BOM — 한글 Windows PowerShell 5.1 이 949 로 읽어 한글 주석이 줄바꿈을 삼키는 것 방지
+  fs.writeFileSync(_ps1Path, '\uFEFF' + _PS1_CONTENT, 'utf8');
   return _ps1Path;
 }
 

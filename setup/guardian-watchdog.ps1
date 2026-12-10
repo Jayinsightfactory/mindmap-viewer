@@ -77,7 +77,7 @@ function Guardian-GitSync {
     } -ArgumentList $dir, $gitRepo
     $null = Wait-Job $j -Timeout 30
     Remove-Job $j -Force -ErrorAction SilentlyContinue
-    # [2026-10-21] .code-pin 존중 — start-daemon 서킷브레이커가 bad 커밋을 good 으로 롤백했으면
+    # [2026-10-21] .code-pin 존중 — start-daemon 서킷브레이커가 bad 커밋을 good 으로 롤백했으면 .
     #   운영자가 수정(origin/main != bad)을 올리기 전까지 origin/main 으로 되감지 않는다(크래시 재발 방지).
     $pinPath = "$env:USERPROFILE\.orbit\.code-pin"
     $target = 'origin/main'
@@ -104,7 +104,7 @@ function Guardian-GitSync {
 }
 
 # >>> guardian-start-plan (순수 판정 함수 — tests/unit/session0-guard.test.js 가 이 구간만 떼어 시험한다)
-# [2026-12-10] 세션 0 재발 방지. DESKTOP-L0C2IOT: 감시 서비스(NSSM LocalSystem, 세션 0)가 아래 예비 Start-Process 로
+# [2026-12-10] 세션 0 재발 방지. DESKTOP-L0C2IOT: 감시 서비스(NSSM LocalSystem, 세션 0)가 아래 예비 Start-Process 로 .
 #   start-daemon 반복기를 세션 0 에 띄움 → 12-02 부터 키보드 0건·캡처 빈 화면·유휴=부팅경과(28일).
 #   세션 0 반복기가 하나라도 있으면 (1) 예전 검사가 "이미 떠 있음"으로 끝내고 (2) OrbitDaemon 작업으로 띄운
 #   사용자 세션 반복기도 start-daemon.ps1 중복 검사에 걸려 바로 exit 0 → 세션 0 사본이 영구히 남았다.
@@ -182,7 +182,7 @@ function Guardian-EnsureStartDaemon {
     -WorkerSessions @($workers | ForEach-Object { [int]$_.SessionId })
 
   if ($plan.StopSession0) {
-    # 광역 종료 금지 — 세션 0 의 start-daemon 반복기 먼저(재기동 막기), 그 다음 세션 0 personal-agent 만 PID 로
+    # 광역 종료 금지 — 세션 0 의 start-daemon 반복기 먼저(재기동 막기), 그 다음 세션 0 personal-agent 만 PID 로 .
     $stopped = @()
     foreach ($p in @($loops | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $stopped += "loop:$($p.ProcessId)" }
     foreach ($p in @($workers | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $stopped += "node:$($p.ProcessId)" }
@@ -211,7 +211,7 @@ function Guardian-EnsureStartDaemon {
         if ($up.Count -gt 0) { Log-Wd 'start-daemon via OrbitDaemon task (user session)'; return $true }
       }
       if ($plan.Action -eq 'task-only') {
-        # 여기서 직접 띄우면 세션 0 으로 뜬다 — 하지 않고 다음 주기(2분)·사용자 세션 OrbitWatchdog 작업에 맡긴다
+        # 여기서 직접 띄우면 세션 0 으로 뜬다 — 하지 않고 다음 주기(2분)·사용자 세션 OrbitWatchdog 작업에 맡긴다 .
         Log-Wd "OrbitDaemon task did not start daemon (rc=$taskRc) - no session0 fallback, retry next cycle"
         Guardian-Report 'guardian-session0-task-fail' "OrbitDaemon task rc=$taskRc; session0 fallback skipped"
         return $false
@@ -238,7 +238,7 @@ function Guardian-RestartWorker {
       try { $_.Path -like '*mindmap-viewer*' } catch { $false }
     } | ForEach-Object { Stop-Process -Id $_.Id -Force -EA 0 }
   }
-  Log-Wd 'worker (personal-agent) stopped — start-daemon will respawn'
+  Log-Wd 'worker (personal-agent) stopped - start-daemon will respawn'
   Guardian-EnsureStartDaemon | Out-Null
 }
 
@@ -253,12 +253,25 @@ function Guardian-AVExclude {
   } catch {}
 }
 
+# [2026-12-10] 길이를 안전하게 자른다(빈 값·null 도 오류 없이). 예전에는 빈 exec 결과에서 Substring 오류로 보고가 통째로 빠졌다.
+function Limit-WdText([string]$text, [int]$max) {
+  if ($null -eq $text) { return '' }
+  if ($text.Length -le $max) { return $text }
+  return $text.Substring(0, $max)
+}
+
 function Guardian-Report([string]$status, [string]$detail) {
   if (-not $script:pollHdrs) { return }
   try {
-    $detailEsc = ($detail -replace '[\x22\\]', ' ').Substring(0, [Math]::Min(200, ($detail -replace '[\x22\\]', ' ').Length))
-    $body = "{`"events`":[{`"id`":`"wd-$env:COMPUTERNAME-$([DateTimeOffset]::Now.ToUnixTimeSeconds())`",`"type`":`"daemon.update`",`"source`":`"watchdog`",`"sessionId`":`"watchdog`",`"timestamp`":`"$((Get-Date).ToString('o'))`",`"data`":{`"hostname`":`"$env:COMPUTERNAME`",`"status`":`"$status`",`"detail`":`"$detailEsc`"}}]}"
-    Invoke-RestMethod -Uri "$server/api/hook" -Method POST -ContentType 'application/json' -Body $body -Headers $script:pollHdrs -TimeoutSec 5 | Out-Null
+    # [2026-12-10] 손으로 JSON 문자열을 만들면 exec 결과의 줄바꿈·탭에서 JSON 이 깨져 보고가 사라졌다 -> ConvertTo-Json + UTF-8 바이트로 보낸다(한글 깨짐 방지)
+    $evt = @{
+      id = "wd-$env:COMPUTERNAME-$([DateTimeOffset]::Now.ToUnixTimeMilliseconds())"
+      type = 'daemon.update'; source = 'watchdog'; sessionId = 'watchdog'
+      timestamp = (Get-Date).ToString('o')
+      data = @{ hostname = $env:COMPUTERNAME; status = $status; detail = (Limit-WdText $detail 2000) }
+    }
+    $body = @{ events = @($evt) } | ConvertTo-Json -Depth 5 -Compress
+    Invoke-RestMethod -Uri "$server/api/hook" -Method POST -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -Headers $script:pollHdrs -TimeoutSec 5 | Out-Null
   } catch {}
 }
 
@@ -295,10 +308,13 @@ try {
         } -ArgumentList $c
         $null = Wait-Job $execJob -Timeout 30
         $out = ''
-        try { $out = Receive-Job $execJob -ErrorAction SilentlyContinue } catch {}
+        try { $out = (Receive-Job $execJob -ErrorAction SilentlyContinue | Out-String) } catch {}
+        $jobState = "$($execJob.State)"
         Remove-Job $execJob -Force -ErrorAction SilentlyContinue
-        Log-Wd "exec: $($c.Substring(0, [Math]::Min(100, $c.Length)))"
-        Guardian-Report 'guardian-exec' ($out.Substring(0, [Math]::Min(150, $out.Length)))
+        $out = "$out".Trim()
+        if (-not $out) { $out = "(no output; job=$jobState)" }
+        Log-Wd "exec: $(Limit-WdText $c 100)"
+        Guardian-Report 'guardian-exec' (Limit-WdText $out 2000)
       } elseif ($act -eq 'restart') {
         Guardian-RestartWorker
         Guardian-Report 'guardian-restart' 'worker restarted via guardian'
@@ -343,7 +359,7 @@ try {
 $deadFlag = "$env:USERPROFILE\.orbit\.dead-cycles"
 
 if (-not $alive) {
-  Log-Wd 'worker dead — recovering'
+  Log-Wd 'worker dead - recovering'
 
   $crashInfo = ''
   try {
@@ -358,7 +374,7 @@ if (-not $alive) {
     Invoke-RestMethod -Uri "$server/api/hook" -Method POST -ContentType 'application/json' -Body $body -Headers $script:pollHdrs -TimeoutSec 5 | Out-Null
   } catch {}
 
-  Guardian-AVExclude          # 죽었으면 AV예외 재확인 후
+  Guardian-AVExclude          # 죽었으면 AV예외 재확인 후 .
   # start-daemon.ps1 루프가 데몬 사망 시 이미 git pull 담당 — 중복 제거 (hang 방지)
   Guardian-EnsureStartDaemon | Out-Null
 
