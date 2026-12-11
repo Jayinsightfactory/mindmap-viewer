@@ -135,3 +135,10 @@ describe('erp-change-link isConfirmScreen', () => {
     for (const s of ['신규 주문 등록', '출고 분배', '', null]) expect(isConfirmScreen(s)).toBe(false);
   });
 });
+
+describe('erp-change-link isNoLogScreen 사용자 화면', () => {
+  const { isNoLogScreen } = require('../../src/erp-change-link');
+  test('사용자 관리·사용자 등록은 대조 원천 없음 → not_covered', () => {
+    for (const s of ['사용자 관리', '사용자 등록']) expect(isNoLogScreen(s)).toBe(true);
+  });
+});
