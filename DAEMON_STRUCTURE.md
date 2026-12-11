@@ -28,15 +28,16 @@
 | `src/daemon-updater.js` (=**워커**) | **60초마다** `/api/daemon/commands` 폴링 + 자동업데이트(평일 09:30/13:00/15:00). 명령 직접실행: gitpull-worker·reclone-worker·exec·config·capture-config. `GUARDIAN_ONLY_ACTIONS=['reinstall']`(restart/update는 워커 직접). `pullAndRestart`=git reset+process.exit("최신"이면 skip) |
 | `src/self-healer.js` | 모듈 에러시 자동 재시작. 60min 캡처없으면 screen-capture 재시작. 토큰은 보존(자기파괴 금지, 4e8aa0a) |
 | `src/drive-uploader.js` | Google Drive 업로드 — **현재 OFF**(서비스계정 quota 403). 분석=서버큐+CLI워커 |
-| `setup/guardian-watchdog.ps1` (=**라이프라인**) | **NSSM LocalSystem 서비스가 2분마다** 실행. ①AV자가예외 ②worker 死검사+재시작(WMI 폴백) ③guardian-alive heartbeat ④자가재설치(30분 死시 install.ps1 -File). 명령처리: exec/restart/update/reinstall/config. ⚠️ NSSM 설치 성공이 라이프라인 생명줄 |
-| `setup/guardian-start-daemon.ps1` | start-daemon.ps1 — ps1 루프로 personal-agent 재respawn |
+| `setup/guardian-watchdog.ps1` (=**라이프라인**) | NSSM LocalSystem 서비스가 `watchdog-loop.ps1` 루프 안에서 실행(설계 2분). ⚠️ **실측: 루프는 시작할 때 읽은 파일대로 돈다** — clean-install 이 1800초 루프로 덮어쓴 PC 는 부팅 뒤 내내 30분 주기였다(DESKTOP-L0C2IOT 12-11, guardian-alive :29·:59 간격). 2026-12-11 부터 템플릿 `setup/guardian-watchdog-loop.ps1`(120초) + 감시기가 「루프 시작 뒤 루프 파일이 바뀜」을 보면 NSSM 루프만 끝내 새 내용으로 다시 뜸. ①AV자가예외 ②worker 死검사(**공용 판정 `Get-OrbitWorkerState`: 명령줄 + `~/.orbit/worker-alive.json`**)+재시작 ③guardian-alive heartbeat ④자가재설치(사용자 로그인 + 로그온·절전 해제 5분 뒤부터 센 死 15회). 명령처리: exec/restart/update/reinstall/config. **세션 0(SYSTEM)에서는 수집 프로그램을 띄우지 않는다**(로그인 전엔 기다림, 로그인 뒤엔 OrbitDaemon 작업으로만) |
+| `setup/guardian-start-daemon.ps1` | start-daemon.ps1 — ps1 루프로 personal-agent 재respawn. 다른 세션 사본이 살아 있으면(신호 파일) 띄우지 않고 1번 보고(`start-daemon-other-session`) 후 기다림. 워커 로그가 잠겨 있으면 `worker-stderr-p<PID>.log` 로 바꾸고, node 가 못 뜨면 `worker launch-fail: <오류>` 를 daemon.log 에 남기며 급사·서킷브레이커·롤백 집계에서 뺀다(2026-12-11) |
 
 ## 4. 자동시작·복구 5중 (install.ps1이 등록)
 1. **OrbitDaemon** schtasks (AtLogOn) — 데몬 기동
 2. **OrbitWatchdog** (2분 주기) — worker 死검사+명령폴링 *(30분→2분, 2026-06-18)*
-3. **OrbitWatchdogSvc** NSSM 서비스 (LocalSystem=admin, 2분 loop) — 라이프라인 본체
+3. **OrbitWatchdogSvc** NSSM 서비스 (LocalSystem=admin, `watchdog-loop.ps1` 120초 loop — 단 루프 파일이 1800초였던 PC 는 실측 30분, 12-11 수정으로 루프 자동 다시 읽기) — 라이프라인 본체. 로그인 전 세션 0 에서는 수집 프로그램을 띄우지 않음
 4. **OrbitCodeSync** (10분) — `git reset --hard origin/main` + HEAD 변경시 데몬 재시작
 5. **HKCU\Run** + **Startup 바로가기** — 로그인시 백업 기동
+- **[2026-12-11] 아침 경합 정리**: 절전 해제 같은 초에 SYSTEM 감시기가 「로그인 사용자 없음」으로 세션 0 반복기를 띄우고 1초 뒤 직원이 로그온 → 직원 세션 반복기가 세션 0 사본을 못 보고(직원 권한에선 SYSTEM 프로세스 명령줄이 빈칸) 공용 `worker-stderr.log` 잠금으로 0초 실패 반복 → 감시기 死 15번 → 자가 재설치. 고친 뒤: 세션 0 은 기다림, 살아 있나는 `worker-alive.json`(워커 20초마다, 90초 신선) 공용 판정, 잠금 시 PID별 로그, 감시기·반복기·루프 파일은 **워커 시작 때마다** 템플릿과 비교해 다를 때만 BOM 으로 다시 씀(예전엔 `_postUpdate` 경로에서만 → gitpull·번들·OrbitCodeSync 로 코드만 바뀐 PC 는 옛 감시기 그대로였다).
 
 ## 5. 명령 채널 (원격 제어)
 - 큐: `POST /api/daemon/command {hostname, action}` (admin=config 토큰 dlaww584. 마스터 orbit_은 403). PG `orbit_daemon_commands` 영속(TTL 없음).

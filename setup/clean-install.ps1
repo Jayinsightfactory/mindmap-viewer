@@ -382,16 +382,19 @@ if (-not ($sdOk -and $wdOk)) {
 }
 Log "Guardian scripts: start-daemon + watchdog"
 
-# watchdog-loop: Registry Run 백업용 (schtasks 실패 시에도 30분 polling)
+# watchdog-loop: Registry Run 백업 + NSSM 서비스(OrbitWatchdogSvc)가 같은 파일을 돈다 .
+# [2026-12-11] 예전 1800초 본문이 install.ps1 의 서비스 루프 파일을 덮어써 서비스 주기가 30분이 됐다 -> 템플릿(120초) 사용 .
 $wdLoopPath = "$OrbitDir\watchdog-loop.ps1"
+if (-not (Write-GuardianScript 'guardian-watchdog-loop.ps1' $wdLoopPath @{})) {
 $wdLoopBody = @"
 `$ErrorActionPreference = 'SilentlyContinue'
 while (`$true) {
   try { & '$watchdogScript' } catch {}
-  Start-Sleep -Seconds 1800
+  Start-Sleep -Seconds 120
 }
 "@
 [IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, (New-Object System.Text.UTF8Encoding($true)))
+}
 
 $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not (Test-Path $psExe)) { $psExe = 'powershell.exe' }

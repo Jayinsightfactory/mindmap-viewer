@@ -12,7 +12,7 @@ const ROOT = path.join(__dirname, '..', '..');
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 // 쓰기 함수(daemon-updater _postUpdate · install.ps1/clean-install.ps1 Write-GuardianScript)가 PC 에 다시 쓰는 템플릿.
 // 쓰는 쪽이 BOM 을 빠뜨려도 버티도록 "BOM 없이 949 로 읽어도" 구문이 맞아야 한다(이중 방어).
-const WRITTEN_TEMPLATES = ['setup/guardian-start-daemon.ps1', 'setup/guardian-watchdog.ps1'];
+const WRITTEN_TEMPLATES = ['setup/guardian-start-daemon.ps1', 'setup/guardian-watchdog.ps1', 'setup/guardian-watchdog-loop.ps1'];
 // 내려받은 그대로(-OutFile → -File) 실행되는 설치 스크립트 — BOM 이 바이트째 보존되므로 BOM 필수.
 const DOWNLOADED_SCRIPTS = ['setup/install.ps1', 'setup/clean-install.ps1', 'setup/install-open.ps1'];
 

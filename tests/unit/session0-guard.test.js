@@ -118,7 +118,7 @@ describe('guardian-watchdog.ps1: 세션 0 분기', () => {
       ['L0C2IOT: SYSTEM 감시기 + 로그인 + 세션0 사본', true, true, [0, 0], [0], 'task-only', true],
       ['정상 PC: 사용자 세션 반복기', true, true, [1], [1], 'none', false],
       ['사용자 반복기 + 세션0 워커 혼재', true, true, [1], [0, 1], 'none', true],
-      ['로그인 전 부팅: 반복기 없음', true, false, [], [], 'spawn', false],
+      ['로그인 전 부팅: 반복기 없음 -> 세션 0 으로 띄우지 않고 기다림(12-11)', true, false, [], [], 'wait', false],
       ['로그인 전 부팅: 세션0 사본 유지', true, false, [0], [0], 'none', false],
       ['SYSTEM 감시기 + 로그인 + 아무것도 없음', true, true, [], [], 'task-only', false],
       ['사용자 세션 감시기 + 없음', false, true, [], [], 'task-then-spawn', false],
