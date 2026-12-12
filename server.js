@@ -9337,6 +9337,11 @@ app.use('/api/kakao', require('./routes/kakao-decrypt')({ getDb: dbModule.getDb 
 app.get(['/api/messenger/messages', '/api/messenger/rooms'], async (req, res, next) => { const code = await _visionThumbAdminOk(req); if (code) return res.status(code).json({ error: code === 401 ? 'unauthorized' : 'admin only' }); next(); });
 app.use('/api/messenger', require('./routes/messenger-intake')({ getDb: dbModule.getDb, adminOk: _visionThumbAdminOk }));
 
+// ─── 대화 전달 관제 공용 상태·작업 큐 (2026-12-12) — 미니앱과 네노바 웹이 같은 값을 본다.
+// 방 별칭·감시 방·번역 캐시·발송 이력·파일 작업 지시 큐·작업 버튼 템플릿. 실행(발송·파일 작업)은 운영 PC 워커가 한다.
+// 고친 이유: 같은 화면이 두 곳(미니앱·네노바 웹)에 생겨, 쓰는 값을 한 곳에 두지 않으면 서로 덮어쓴다.
+app.use('/api/conv-dispatch', require('./routes/conv-dispatch')({ getDb: dbModule.getDb, adminOk: _visionThumbAdminOk }));
+
 // ─── PAD 커넥터 (nenova ERP 자동화) ─────────────────────────────────────────
 app.use('/api/pad', require('./routes/pad-connector')({ getDb: dbModule.getDb }));
 
