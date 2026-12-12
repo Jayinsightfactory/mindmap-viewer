@@ -16,9 +16,11 @@
  */
 
 const express = require('express');
+const { BoundedMap, registerCache } = require('../src/memory-bounds');
 
-// ─── 공개 배지 설정 저장소 (인메모리) ────────────────────────────────────────
-const badgePublishMap = new Map(); // userId → { published, style, since }
+// ─── 공개 배지 설정 저장소 (인메모리, LRU 1000건 상한) ───────────────────────
+const badgePublishMap = new BoundedMap({ maxEntries: 1000 }); // userId → { published, style, since }
+registerCache('badgePublishMap', () => badgePublishMap.size, (now) => badgePublishMap.prune(now));
 
 // ─── SVG 생성 ────────────────────────────────────────────────────────────────
 

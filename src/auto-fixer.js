@@ -143,9 +143,11 @@ const FIX_PATTERNS = [
   },
 ];
 
-// ── 쿨다운 추적 (메모리) ─────────────────────────────────────────────────────
+// ── 쿨다운 추적 (메모리, LRU 500건 + 24시간 TTL) ────────────────────────────
 // key: `${hostname}:${patternId}`, value: last fix timestamp
-const _cooldowns = new Map();
+const { BoundedMap, registerCache } = require('./memory-bounds');
+const _cooldowns = new BoundedMap({ maxEntries: 500, ttlMs: 24 * 60 * 60 * 1000 });
+registerCache('autoFixCooldowns', () => _cooldowns.size, (now) => _cooldowns.prune(now));
 
 // ── 수정 이력 ───────────────────────────────────────────────────────────────
 const _fixHistory = [];

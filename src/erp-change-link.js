@@ -53,7 +53,8 @@ const SAVE_STEP = /^(저장|확정|확정취소|신규|수정|삭제|적용|등�
 // 내보내기 완료: 이카운트 업로드용 견적서 엑셀 다운 후 파일 저장 대화상자(11/24 16:14~16:17 김도준 4건 no_change 오인).
 // 업체별 품목 단가관리: CustomerProdCost(거래처×품목 단가)는 작성자·시각 컬럼이 없어 대조 원천에 흔적이 없다(11/12 17:27 김도준 수정 1건 no_change 오인).
 // 거래처 관리·신규 거래처 등록·재고관리·변경 내역 조회: 거래처·재고 기준정보와 조회 화면이라 원천에 작성자·시각 이력이 없다(11/30 18:07~18:13 김도준 화면 전환 7초 간격 4건 no_change 오인). 흔적이 잡히는 건은 rows 가 비지 않아 그대로 matched.
-const NO_LOG_SCREEN = /^(엑셀 저장|내보내기 완료|품목관리|신규 제품 등록|불량\/검역 등록|업체별 품목 단가관리|거래처 관리|신규 거래처 등록|재고관리|변경 내역 조회)$/;
+// 사용자 관리·사용자 등록: exe 계정 기준정보(UserInfo)라 주문·출고 이력 원천에 작성자·시각이 없다(12/10 설연주 17:53~17:55 수정·저장 4건 no_change 오인).
+const NO_LOG_SCREEN = /^(엑셀 저장|내보내기 완료|품목관리|신규 제품 등록|불량\/검역 등록|업체별 품목 단가관리|거래처 관리|신규 거래처 등록|재고관리|변경 내역 조회|사용자 관리|사용자 등록)$/;
 const isNoLogScreen = (screen) => NO_LOG_SCREEN.test(String(screen || '').trim());
 // 인쇄·견적서 출력 화면: 출력은 데이터를 바꾸지 않는다(앞 단계 저장이 원천에 잡히면 그대로 matched). 못 찾았을 때만 헛수고(no_change)가 아니라 not_covered 로 분류.
 // 입고 원장삭제: 전산 대조 원천(WarehouseMaster 생성 시각만 기록)에 삭제 흔적이 없다 → 'no_change'(헛수고 오인)가 아니라 'not_covered'.
@@ -69,8 +70,16 @@ const isDistributeScreen = (screen) => /^출고 분배$/.test(String(screen || '
 // 재고 조정 등록: exe 가 재고(StockMaster·ProductStock)만 갱신하고 작성자·시각 이력이 없어 대조 원천에 흔적이 없다
 // (11/17 강현우 재고 조정 저장 8건: 시각 근처 nenovass1 변경 0건). 화면 이름이 '신규 주문 등록' 등으로 잘못 읽혀도 '조정등록' 단계가 있으면 같은 동작이다.
 // 'no_change'(헛수고 오인)가 아니라 'not_covered'. 흔적이 잡히는 건은 rows 가 비지 않아 그대로 matched.
+// 엑셀 파일 저장(Ctrl+S): 화면 이름이 비고 창 제목이 엑셀 파일(.xlsx / - Excel)이면 전산 DB 저장이 아니다
+// (12/04 09:18 김도준 '49-1 중국 원가자료.xlsx' 저장 2건 no_change 오인). 전산 화면 이름이 읽힌 건은 건드리지 않는다.
+const isExcelFileSave = (d) => !String((d && d.uia && d.uia.screen) || '').trim() && /\.xlsx?\b|- Excel\b/i.test(String((d && d.ctx) || ''));
 const isStockAdjust = (uia) => /^재고 조정 등록$/.test(String((uia && uia.screen) || '').trim()) || ((uia && uia.steps) || []).includes('조정등록');
 const isPrintScreen = (screen) => /^(인쇄|견적서 출력)$/.test(String(screen || '').trim());
+// 확정·확정 취소: 출고 확정은 ShipmentMaster 확정 표시만 바꾸고 작성자·시각 이력이 없다(ShipmentHistory 는 상세 수정만 기록).
+// 확정 취소→저장→확정을 되풀이해도 상세가 안 바뀌면 원천에 흔적이 없다(12/07 김도준 확정 5건 동안 nenovass4 변경 0건 — 13:28·15:56·16:08·16:24·16:26).
+// 종료: 창을 닫을 때 한 세션 전체가 '종료' 화면으로 묶인 것(12/07 17:48 엑셀 다운·출력 단계 포함)이라 화면이 아니라 저장 대상이 없다.
+// 둘 다 'no_change'(헛수고 오인)가 아니라 'not_covered'. 흔적이 잡히는 건은 rows 가 비지 않아 그대로 matched.
+const isConfirmScreen = (screen) => /^(확정|확정 ?취소|종료)$/.test(String(screen || '').trim());
 // '신규'는 빈 입력창을 여는 버튼일 뿐 저장이 아니다 — 저장 확인 단계(저장·확정·수정·삭제·적용·등록·업로드·분배)나 saved>0 이 있어야 '저장했다'로 본다.
 const REAL_SAVE_STEP = /^(저장|확정|확정취소|수정|삭제|적용|등록|업로드|분배)$/;
 const hasRealSave = (uia) => ((uia && uia.saved) || 0) > 0 || ((uia && uia.steps) || []).some(s => REAL_SAVE_STEP.test(s));
@@ -190,7 +199,7 @@ async function linkErpChanges(pool, hours = 2, opts = {}) {
     const th = typedHits(rows, typed);
     const erpData = rows.length
       ? { matched: true, changeId: rows[0].changeId, ...summarize(rows), typed: { checked: !!typed, customers: th.customers, items: th.items, confirmed: !!(th.customers.length || th.items.length) } }
-      : { matched: false, reason: (isNoLogScreen(x.d.uia.screen) || isPrintScreen(x.d.uia.screen) || isLedgerDelete(x.d.uia) || isWarehouseEditScreen(x.d.uia.screen) || isEstimateEditScreen(x.d.uia.screen) || isDistributeScreen(x.d.uia.screen) || isStockAdjust(x.d.uia)) ? 'not_covered' : !hasRealSave(x.d.uia) ? 'no_save' : changes.some(r => r.kind === 'shipment') || /주문/.test(x.d.uia.screen || '') ? 'no_change' : 'not_covered' };
+      : { matched: false, reason: (isNoLogScreen(x.d.uia.screen) || isPrintScreen(x.d.uia.screen) || isConfirmScreen(x.d.uia.screen) || isLedgerDelete(x.d.uia) || isWarehouseEditScreen(x.d.uia.screen) || isEstimateEditScreen(x.d.uia.screen) || isDistributeScreen(x.d.uia.screen) || isStockAdjust(x.d.uia) || isExcelFileSave(x.d)) ? 'not_covered' : !hasRealSave(x.d.uia) ? 'no_save' : changes.some(r => r.kind === 'shipment') || /주문/.test(x.d.uia.screen || '') ? 'no_change' : 'not_covered' };
     if (rows.length) matched++;
     if (opts.dryRun) { sample.push({ id: x.a.id, user: x.user, screen: x.d.uia.screen, steps: x.d.uia.steps.slice(0, 8), saved: x.d.uia.saved, erp: erpData }); continue; }
     await pool.query(`UPDATE unified_events SET data = jsonb_set(data::jsonb, '{erp}', $2::jsonb) WHERE id=$1`, [x.a.id, JSON.stringify(erpData)]);
@@ -217,4 +226,4 @@ async function linkErpChanges(pool, hours = 2, opts = {}) {
   return { targets: targets.length, matched, changes: changes.length, users: userMap, ...(opts.dryRun ? { sample } : {}) };
 }
 
-module.exports = { isNoLogScreen, isPrintScreen, isLedgerDelete, isWarehouseEditScreen, isEstimateEditScreen, isDistributeScreen, isStockAdjust, hasRealSave, linkErpChanges, learnUserMap, summarize, fetchChanges, OFFICIAL_ERP_USER, typedHits, nameTokens };
+module.exports = { isNoLogScreen, isPrintScreen, isConfirmScreen, isLedgerDelete, isWarehouseEditScreen, isEstimateEditScreen, isDistributeScreen, isStockAdjust, isExcelFileSave, hasRealSave, linkErpChanges, learnUserMap, summarize, fetchChanges, OFFICIAL_ERP_USER, typedHits, nameTokens };

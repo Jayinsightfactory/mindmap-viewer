@@ -2685,3 +2685,97 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 일: `nenova-erp-ui` PR #2184 `Deploy to Cafe24` 완료 후 본 PR 머지·worktree 정리
 4. 검증 상태: `node tests/work-file-uploader.check.js` PASS, `node tests/work-drive-inventory.check.js` PASS, `npx jest tests/unit/work-file-uploader.test.js` 13/13 PASS, `npm test` 49/49 suites (514/514 tests) PASS, `pstack-verify.cjs` PASS 예정. 미검증: 실운영 배포 후 서버 `drive-ingest-check` 연동 실측
 5. 주의/잠금: `nenova-erp-ui` #2184 배포 전 머지 금지(실서버 미배포 시에도 `precheckShas`는 안전 폴백하지만 순서 준수). `BACKFILL_VERSION=3`·`MAX_BYTES=Infinity` 유지
+
+## 2026-12-02 업무 파일 백필 과부하 재발 방지(올린 파일 디스크 기억·백필 20초 간격·429 대기) — Draft PR, 합치기 전 사장님 승인 필요
+- 요약: #167(BACKFILL_VERSION=2) 뒤 직원 PC가 1,000개씩 1.2초 간격(실측 분당 49.4건/PC)으로 drive-ingest 에 올리고, 「올린 파일」을 메모리에만 기억해 재시작마다 같은 파일을 다시 보냄(실측 40개 중 40개 재전송). 서버가 429 를 주면 완료 표식이 안 써져 재시작마다 처음부터 반복. `src/work-file-uploader.js`: ① `~/.orbit/drive-upload-ledger.json` 에 경로+크기+수정시각·SHA-256 기억(원자적 쓰기, 깨지면 빈 상태) ② 백필 간격 기본 20초(+0~50% 무작위)·자동 시작 2분+0~30분 무작위·명령 백필 0~5분 무작위·실시간 우선 ③ 429/503 Retry-After 준수, 백필 지수 백오프(20s→최대 30분), 실시간 파일은 429 로 버리지 않고 72시간·500건 상한 대기열 ④ 4xx 거절도 기억(같은 내용 재전송 안 함). `server.js` nenova-ingest-config 에 `DRIVE_BACKFILL_INTERVAL_SEC`·`DRIVE_BACKFILL_PAUSED` 조절값(직원 PC 재시작 없이 10분 내 반영). 연결 목표: g07.
+- 검색어: work-file-uploader drive-ingest 429 Retry-After backfill 백필 과부하 ledger drive-upload-ledger BACKFILL_VERSION DRIVE_BACKFILL_PAUSED DRIVE_BACKFILL_INTERVAL_SEC 네노바웹 재시작
+- 18:31 #171(25MB 상한 제거·스트리밍·BACKFILL_VERSION 3) 본편 합쳐짐 → origin/main 병합(rebase 없음). 충돌 3파일: work-file-uploader.js(우리 쪽 기준에 #171 hashFileStream·openFileBlob·uploadTimeoutMs·MAX_BYTES=Infinity·VERSION 3 재적용), server.js(maxMB:0 + 조절값), WORK_MEMORY.md(둘 다 유지). 큰 파일 보호 추가: 앞단 버퍼링 프록시 뒤에서는 429여도 200MB 전부 전송됨(실측) → 백필에서 20MB 이상은 맨 뒤 + 최근 10분 429·5xx 없을 때만.
+1. 작업 위치: mindmap-viewer / cld/backfill-throttle / C:\Users\USER\mv-cld-backfill-throttle / Draft PR #172
+2. 완료된 것: src/work-file-uploader.js, server.js(조절값 2개, maxMB 0 유지), tests/unit/work-file-uploader-throttle.test.js(신규 11개)
+3. 남은 할 일: 사장님 승인 → 평일 08:30~18:20 밖에 합치기 → 카나리 1대 확인 → 확대. #171 이 이미 본편(VERSION 3)이라 다음 배포 때 v3 백필이 모든 PC에서 다시 돈다 — 이 PR이 같이 나가야 1.2초 간격 폭주를 막음. 서버(nenova-erp-ui)에 본문 없이 해시만 묻는 길 추가 권장
+4. 검증 상태: (병합 후) 시험 17/17 통과(1,000개·빈 원장 첫 실행 분당 최대 3건·평균 2.4건, 재시작 뒤 0건), 전체 518 중 516 통과(private-ready-and-backup-guard 2건은 본편 기존 실패), 큰 파일 429 실측: 직접 응답이면 0.1MB 만 전송·버퍼링 프록시면 200MB 전부. 미검증: 실제 직원 PC·운영 네노바웹 동작, 운영 앞단 프록시 버퍼링 설정
+5. 주의/잠금: #171 병합 완료로 충돌 해소. 이후 누구도 이 PR 없이 BACKFILL_VERSION 을 올리지 말 것. 연결 목표: g07 / 학습 반영: 없음
+
+## 2026-12-03 #172 를 #174·#175 위에 다시 얹음(본편 병합) — 사장님 「172 진행」 승인 후 합치기
+- 요약: 그사이 본편에 #174(영구 SHA 기억 `drive-seen-sha.json`·지수 백오프 쿨다운·재시도 상한 8·대기열 150)와 #175(서버 SHA 사전조회 `/api/work/drive-ingest-check`·서버 속도 적응형 간격 24초), #176(LINE, 무관)이 들어옴. 겹치는 부분은 본편 것을 그대로 쓰고(내 디스크 원장·내 20초 간격·내 백오프는 버림), #172 에만 있던 것만 얹음: ① 실시간 파일은 429·5xx·네트워크로 밀려도 횟수(8회)로 버리지 않고 72시간까지 대기열 유지 ② 서버 조절값 `DRIVE_BACKFILL_PAUSED`·`DRIVE_BACKFILL_INTERVAL_SEC`(server.js + 백필 루프가 파일마다 확인) ③ 20MB 이상 큰 파일은 백필 맨 뒤 + 최근 10분 429·5xx 없을 때만 ④ 시험용 시계 주입(`__test`). BACKFILL_VERSION 은 3 그대로(올리지 않음). `?sha=` 단건 조회는 넣지 않음 — 본편 #175 가 이미 같은 일을 묶음 조회로 함. 연결 목표: g07.
+- 검색어: work-file-uploader 172 174 175 drive-seen-sha drive-ingest-check DRIVE_BACKFILL_PAUSED DRIVE_BACKFILL_INTERVAL_SEC 실시간 대기열 72시간 큰 파일 백필 429
+1. 작업 위치: mindmap-viewer / cld/backfill-throttle / C:\Users\USER\mv-cld-backfill-throttle / PR #172
+2. 완료된 것: src/work-file-uploader.js(본편 기준 + 위 ①~④), server.js(조절값 2개), tests/unit/work-file-uploader-throttle.test.js(본편 구조에 맞춰 7개로 다시 씀)
+3. 남은 할 일: 합친 뒤 배포·PC 재접속 확인, 내일 09:00~09:10 출근 직후 drive-ingest 분당 건수·429·네노바웹 재시작 확인. 이상 시 Railway `DRIVE_BACKFILL_PAUSED=1`(켜기 전 지휘실 보고)
+4. 검증 상태: 업로더 시험 20/20(1,000개 빈 기억 첫 실행 업로드 분당 최대 3건·평균 2.5건, 재시작 뒤 0건, 사전조회로 본문 0건, 실시간 429 9회 뒤 전송), 전체 523 중 521 통과(private-ready-and-backup-guard 2건 본편 기존 실패). 미검증: 직원 PC 실동작
+5. 주의/잠금: 다음에 BACKFILL_VERSION 을 올리면 전 PC 백필이 다시 돈다 — 올릴 때는 반드시 이 간격·사전조회 경로 위에서. 연결 목표: g07 / 학습 반영: 없음
+
+## 2026-12-03 — 직원 PC 명령 보내는 경로 관리자 전용 잠금 (초안 PR)
+- 원인: 명령 큐에 넣는 경로 중 force-update·force-restart·clear-commands·automation/test(run-script)·capture-timing POST 는 검사 없음, force-update-all 은 직원용 orbit_ 토큰도 통과. PC 가 받아 가는 길(GET /api/daemon/commands)은 그대로 둠.
+- 수정: 위 경로에 _adminGate(관리자·관리자 토큰·마스터 토큰·PG 관리자 계정). 이미 관리자만 받던 daemon/command·push-token·push-exec 는 PG 에만 있는 관리자 열쇠도 통과하게 비동기 판정 추가(사장님 명령이 막히지 않게). data-intel/evolve 도 게이트.
+- 검색어: command-admin-only force-update-all force-restart clear-commands automation/test push-exec 관리자 전용 직원 PC 명령 isAdminReqAsync
+1. 작업 위치: mindmap-viewer / cld/command-admin-only / C:\Users\USER\mv-cld-command-admin-only / 초안 PR
+2. 완료된 것: server.js(명령 경로 8곳 게이트 + 3곳 비동기 관리자 판정), tests/unit/command-admin-only.test.js(16개)
+3. 남은 할 일: 사장님 쪽 보내는 열쇠 종류 확인(저장소·nenova-pm·hq tools 에 호출 스크립트 없음 → 임의 호출 열쇠 불명) 뒤 업무 시간 밖에 합치기
+4. 검증 상태: 신규 16/16, 전체 539 중 536 통과(기존 실패 3건 main 에서도 실패). 미검증: 실서버 동작, 사장님 실제 열쇠의 관리자 통과 여부
+5. 주의/잠금: server.js 의 명령 경로 라인. 합치지 않음. 연결 목표: g14 / 학습 반영: 없음
+
+## 2026-12-04 수입 도착 공지방 읽기 피드(`nenova-import-schedule-feed`) 쿼리 고속화 및 캐시·중복요청 합치기 반영
+- 요약: `GET /api/kakao/nenova-import-schedule-feed` 호출마다 실행되던 `SELECT DISTINCT chat_id` 전체 이력 힙 스캔을 `(chatroom, created_at DESC)` 인덱스를 타는 최근 90일 범위 조회 + 10분 인메모리 캐시(최대 128개·중복/결측 미캐시 보안 가드 유지·동시 조회 single-flight)로 전환하고, 본문 조회 SQL에 `(chatroom, created_at DESC)` 인덱스 선행 서브쿼리(`OFFSET 0` 플래너 펜스)를 적용해 `external_message_id` 전체 인덱스 스캔 역전을 차단했다. 또한 인증 통과 후 동작하는 20초 응답 캐시(최대 64개 키 `chatroom|source|start|end|after|limit`, `inFlight` 중복 합치기, `/api/kakao/import` 신규 수신 시 즉시 무효화)를 추가해 다중 워커·서버 동시 조회 시 PostgreSQL 중복 쿼리를 원천 차단했다. 연결 목표: `g01`, `g18`, `g19`.
+- 검색어: nenova-import-schedule-feed kakao-decrypt scheduleRoomCache scheduleFeedCache single-flight inFlight idx_kakao_messages_chatroom_created_at 수입 도착 공지방 캐시 고속화
+1. 작업 위치: `mindmap-viewer` / `perf/kakao-import-schedule-feed` / `C:\Users\USER\mv-agy-kakao-feed-fast` / PR 생성 및 main 병합 진행
+2. 완료된 것: `routes/kakao-decrypt.js` (`nenova-import-schedule-feed` 인덱스 범위 스캔·10분 방 식별자 캐시·20초 응답 캐시·single-flight·import 무효화), `tests/unit/nenova-import-schedule-feed.test.js` (단위 시험 4건 추가, 총 13건)
+3. 남은 할 일: PR 생성 → CI 통과 확인 → squash 병합 → Railway 재배포 헬스·엔드포인트 응답 확인 → 워크트리 정리 및 중앙지휘실 동기화
+4. 검증 상태: `node --check routes/kakao-decrypt.js` PASS, `tests/unit/nenova-import-schedule-feed.test.js` 13/13 PASS, 카톡 관련 5개 스위트 59/59 PASS, 전체 `npm test` 51/51 suites (543/543 tests) PASS, `pstack-verify.cjs` 검증 예정
+5. 주의/잠금: 직원 PC 데몬 파일(`daemon/**`) 및 DB DDL 마이그레이션 0건 수정. 동명 채팅방 중복 시 503 차단 계약·반환 스키마·커서 정렬 100% 동일 유지. 연결 목표: g01, g18, g19 / 학습 반영: 반영완료
+## 2026-12-03 — /api/admin/daemon-health 등 직원 개인정보 열림 잠금 (초안 PR)
+- 원인: daemon-health 는 만든 날(2026-04-15, 6f2154c)부터 자격 검사가 없었음(뺀 이력 없음). 응답에 직원 이름·이메일·호스트명 포함. 같은 유형 9개 경로(pc-list·install-diag·raw-events·capture-health·all-users·workspace-add-member·setup-nenova·daemon-log·repair-pc-mapping)도 무검사였음.
+- 수정: daemon-health 는 무로그인에 이름·이메일·호스트명 없는 집계(summary·total, 30초 캐시)만, 관리자에게만 기존 상세. 나머지 9개는 _adminGate.middleware(401/403). 호출자 전수 확인: 헤더를 보내는 호출자만 있거나 호출자 없음.
+- 검색어: daemon-health admin-gate all-users pc-list 직원 이름 이메일 무로그인 노출 잠금 daemon-health-auth
+1. 작업 위치: mindmap-viewer / cld/daemon-health-auth / C:\Users\USER\mv-cld-daemon-health-auth / 초안 PR
+2. 완료된 것: server.js(daemon-health 집계 분리 + 9개 경로 게이트), tests/unit/daemon-health-auth.test.js(13개)
+3. 남은 할 일: 사장님 승인 후 평일 08:30~18:20 밖에 합치기·배포 후 무인증 요청 401/집계 확인. 접두사(orbit_)만 보는 /api/admin 쓰기 경로 8개와 /api/admin/workspaces(orbit-os.html 이 토큰 안 보냄)·orbit-one.html 은 별도 수정 필요
+4. 검증 상태: 시험 신규 13/13, 전체 536개 중 533 통과(기존 실패 3건 main 에서도 실패). 운영 서버는 읽기 GET 2회(필드·건수만). 미검증: 수정 후 실서버 동작, 직원 PC 영향
+5. 주의/잠금: server.js 의 daemon-health·위 9개 경로 라인. 연결 목표: g14 / 학습 반영: 없음
+
+## 2026-12-06 전산 대조 공백(김도준 12/04) 조사
+- 12/04 00:18Z 저장 2건=엑셀 파일(49-1 중국 원가자료.xlsx) Ctrl+S, 화면 이름 빈칸 → no_change 오인. isExcelFileSave 추가(not_covered)
+- 00:24Z 확정 55저장 혼합건·00:19Z 거래처 관리(#166 반영분)는 코드 변경 없음, 원천 /api/ops/erp-change-log 토큰 없어 미검증
+- 위치: mindmap-viewer / fix/erp-excel-save / ../mv-inv-excelsave / PR 생성 / 남은일: PM 머지 / 검증: jest 17 통과, 운영 재대조 미검증 / 주의: erp-change-link.js
+- 연결 목표: 미확인 / 학습 반영: 없음
+검색어: erpgap 김도준 엑셀 파일 저장 no_change isExcelFileSave
+
+## 2026-12-06 업무 파일 백필 재부팅 폭주 차단 · 전역 단일 레인 업로드 큐(5초/건) · 4xx 무재시도
+- 요약: `src/work-file-uploader.js`에 (1) `~/.orbit/drive-backfill-done.json` 중간 진행 저장(20건마다·종료 시) + 완료 키(`path+mtime+size`) + 영구 실패/잠금 건너뛰기 목록(최대 3회)을 도입해 `found.length > 1000`·잠금 파일·재부팅 시 무한 재시도/중복 업로드를 차단했고, (2) `backfill()`·실시간 `onFileChange()`·`drainRetries()`가 공유하는 전역 단일 레인 큐(`concurrency=1`, 최소 간격 `5000ms`, PC당 최대 `12 req/min`)와 (3) 부팅 후 백필 시작 지터 `2~10분`, (4) `429`/`5xx` `Retry-After`+지수 백오프 지터 및 영구 `4xx(400/401/403/404/413/415/422)` 무재시도를 적용했다. `src/egress-monitor.js`에도 `429 Retry-After` 쿨다운·영구 `4xx` 재큐잉 차단을 최소 반영했다.
+- 검색어: work-file-uploader BACKFILL_MARK drive-backfill-done.json single-lane concurrency 5000ms Retry-After PERMANENT_4XX egress-monitor
+1. 작업 위치: `mindmap-viewer` / `fix/work-drive-backfill-ratelimit` / `C:\Users\USER\mv-agy-track3` / PR 생성·CI·머지 진행
+2. 완료된 것: `src/work-file-uploader.js`, `src/egress-monitor.js`, `tests/unit/work-file-uploader-track3.test.js` (30건 동시 `onFileChange`·`429`·`400`·잠금 파일·재시작 시뮬레이션 4건)
+3. 남은 할 일: PR 생성 → CI 통과 → squash 머지 → worktree 정리 및 `sync-nenova-hq.js` 관제 동기화
+4. 검증 상태: `tests/work-file-uploader.check.js` PASS, `tests/unit/work-file-uploader-track3.test.js` 4/4 PASS, 전체 `npm test` 54/54 suites (573/573 tests) PASS, `pstack-verify.cjs` PASS. 미검증: 실직원 PC 배포 후 데몬 재시작 실측
+5. 주의/잠금: 기존 `tests/unit/work-file-uploader.test.js` 및 `work-file-uploader-throttle.test.js` 계약 100% 유지. 연결 목표: g01, g14, g18 / 학습 반영: 없음
+
+## 2026-12-09 Railway 메모리 증가(#229) 근본 수정 — 전 인메모리 캐시·큐 LRU/TTL/바이트 상한화 및 /health 메모리 진단 노출
+- 요약: `src/memory-bounds.js`(`BoundedMap` LRU+TTL+byte cap, `enforceVisionQueueBounds`, `trimDaemonCommands`, `pruneSessionStore`, `MemoryRegistry`, `getMemoryDiagnostics`)를 신설해 `server.js`(비전 큐 사용자 40명·48MB·30분 TTL + `ANTHROPIC_API_KEY` 미설정 시 레거시 `_visionImageQueue` 좀비 base64 복제 차단, `_kiCache` 40→8건, `_graphCache`/`_rlStore`/`_loginStore`/`_visionLastSpooled`/`_recentClicksByUser`/`_hostUserCache`/`_classifyDebounce`/`_pcConflictSeen`/`_watchdogRecentlyKicked`/`_daemonCommands`/`express-session` MemoryStore), `src/signal-engine.js`(`_buffers`/`_blockedSince`), `src/ollama-analyzer.js`(`_sessionClassifyCache`), `routes/flow-map.js`(`_flowCache` 200→64건), `routes/process-mining.js`(`_kakaoSheetCache` 만료 해제), `routes/share.js`/`routes/nodes.js`/`routes/badge.js`/`routes/ontology.js`, `src/points-engine.js`/`src/certificate-engine.js`/`src/dual-skill-engine.js`/`src/email-notifier.js`/`src/auto-fixer.js`/`src/thumbnail-archive-drive.js`/`src/workflow-learner.js` 등 20개 이상의 무제한·미정리 인메모리 스토어에 상한 및 2분 주기 TTL 정리를 일괄 적용했다. 아울러 `/health`에 개인정보·비밀값 0건인 `memory` 진단(`rssMB`, `heapUsedMB`, `heapLimitMB`, `maxOldSpaceMB`, `externalMB`, `arrayBuffersMB`, `caches` 건수)을 노출하고 `config/environment.js` `HEAP_LIMIT_MB` 기본값을 1536MB 힙 기준(`1050`MB)으로 맞췄다.
+- 검색어: memory-bounds BoundedMap enforceVisionQueueBounds trimDaemonCommands pruneSessionStore getMemoryDiagnostics /health rssMB heapLimitMB visionQueue signalBuffers ollamaSessionCache #229
+1. 작업 위치: `mindmap-viewer` / `fix/memory-bounded-caches` / `C:\Users\USER\mv-agy-memory-bound` / PR 생성·CI·머지 진행
+2. 완료된 것: `src/memory-bounds.js` 신설, `server.js`·`config/environment.js`·`services/memory-manager.js`·`routes/`(5개)·`src/`(9개) 인메모리 상한·TTL 정리 적용, `tests/unit/memory-bounded-caches.test.js` 11건 추가
+3. 남은 할 일: PR 생성 → CI 통과 → squash 머지(18:20 KST 이후 배포 창 준수) → Railway 자동배포 후 라이브 `/health` `memory` 실측 및 worktree 정리
+4. 검증 상태: 전 파일 `node --check` PASS, `tests/unit/memory-bounded-caches.test.js` 11/11 PASS, 전체 `npm test` 55/55 suites (584/584 tests) PASS, `pstack-verify.cjs` PASS. 미검증: Railway 배포 직후 라이브 `/health` RSS/힙 실측(머지 후 확인)
+5. 주의/잠금: 기존 API·테스트 계약 100% 유지, `daemon/**` 미수정, `/health` `memory` 필드에 키·사용자명·호스트명 등 PII 미포함. 연결 목표: g01, g14, g18 / 학습 반영: 없음
+
+## 2026-12-10 세션 0(SYSTEM) 실행 재발 방지 — 감시기 교체 · 데몬 오류 보고 · 유휴값 무효 · daemon-health 표시 (초안)
+- 배경: DESKTOP-L0C2IOT(강명훈) 수집 프로그램이 세션 0 / SYSTEM 에서 돌아 12-02 부터 키보드 0건 · 캡처 빈 화면(3,179바이트) · 유휴 = 부팅 경과(약 28일). 근거는 바탕화면 `강명훈_업무데이터_진단_12-10.md` 「원격 진단」.
+- 이력: 예비 Start-Process 는 06-09 `6d35757`(Guardian/Worker 분리, 불사 감시기) 부터 있었고 11-09 `cba5b8d`(#47)에서 "로그인 중이면 OrbitDaemon 작업 먼저, 실패 시 기존 방식 폴백"으로 좁혔다. 그 폴백이 SYSTEM 감시기에서 돌면 세션 0. 게다가 세션 0 반복기가 하나라도 있으면 (1) 감시기는 "이미 떠 있음"으로 끝내고 (2) 작업으로 띄운 사용자 반복기는 start-daemon.ps1 중복 검사에서 exit 0 → 세션 0 사본이 영구 고착(추정, 12-10 15:14 작업 실행 결과 0 과 일치).
+- 수정: `setup/guardian-watchdog.ps1` 순수 판정 `Get-GuardianStartPlan` + 감시기 SYSTEM·로그인 사용자 있으면 세션 0 반복기·워커를 PID 로 내리고 OrbitDaemon 작업으로만 띄움(실패 시 직접 띄우지 않고 2분 뒤 재시도·`guardian-session0-task-fail` 보고). 로그인 전 부팅은 기존 안전장치(직접 띄움) 유지 → 로그인 뒤 다음 주기에 교체. 워커가 살아 있어도 세션 0 사본이면 교체 시도. UTF-8 BOM 추가. `src/session-guard.js` 신설(세션 판정·유휴값 판정). `daemon/personal-agent.js` 시작 시 tasklist 로 세션 판정 → 세션 0/SYSTEM 이면 `daemon.error`(component=session0) 즉시 + 1시간마다, heartbeat `runContext{sessionId,isSystem,session0,inputCapable,reason}`(사용자 이름 없음). 스스로 종료 안 함(서킷브레이커·last-known-good 롤백·감시기 자가 재설치 연쇄 방지). `src/screen-capture.js` 유휴값이 24시간 초과/부팅 경과와 같으면 무효(`idleInvalid` 상태) + user-idle 로 건너뛰지 않음. `server.js` daemon-health 에 `session0` 수(공개 집계 포함)·`session0Hosts`(관리자)·PC별 `runContext`/`session0`.
+- 검색어: session0 세션0 SYSTEM LocalSystem Get-GuardianStartPlan guardian-session0-replaced guardian-session0-task-fail runContext idleInvalid judgeIdleValue session-guard L0C2IOT 강명훈 키보드 0건 빈 화면 유휴 28일
+1. 작업 위치: `mindmap-viewer` / `cld/session0-guard` / `C:\Users\USER\mv-cld-session0-guard` / 초안 PR(합치지 않음, 평일 08:30~18:20 금지)
+2. 완료된 것: `setup/guardian-watchdog.ps1`, `src/session-guard.js`(신규), `daemon/personal-agent.js`, `src/screen-capture.js`, `server.js`, `tests/unit/session0-guard.test.js`(신규 10건)
+3. 남은 할 일: 사장님 승인 뒤 18:20 이후 합치기 → 배포 뒤 `/api/admin/daemon-health` `session0`·`session0Hosts` 확인 → L0C2IOT 는 데몬 자동 업데이트로 watchdog.ps1 이 재생성된 뒤(2분 주기) 사용자 세션으로 교체되는지 확인. 2주 뒤 셀 것: 세션 0 PC 수 0, 키보드·캡처 0건 PC 수
+4. 검증 상태: 전체 jest 56/56 묶음 · 596/596 PASS(신규 10, 기존 실패 0), PowerShell 5.1 구문 검사 0 오류, 판정표 8가지 실제 powershell 실행 PASS, 이 PC 실제 tasklist 판정 user-session(세션 1). 미검증: 실제 세션 0 PC 에서의 교체 동작·OrbitDaemon 작업 기동, NSSM 감시기 아래 Win32_Process.SessionId 값, 배포 뒤 watchdog.ps1 재생성 시점(daemon-updater 업데이트 경로, 서버 번들 동기화 경로에서는 재생성되는지 미확인)
+5. 주의/잠금: 직원 PC 명령 0건 · 서버 설정·DB 쓰기 0건. `setup/install.ps1`·`guardian-start-daemon.ps1` 미수정. 연결 목표: 직원 업무데이터 수집 안정화(g## 연결 미확인) / 학습 반영: 없음
+
+## 2026-12-10 (추가) start-daemon.ps1 BOM 없음 → 한글 Windows PS 5.1 구문 오류 근본 수정 (#189 에 추가, 초안)
+- 원인: `src/daemon-updater.js` `_postUpdate`·`_regenerateBatFile`·복구 쓰기, `setup/install.ps1` `Write-GuardianScript` 등이 PC 의 .ps1 을 BOM 없는 UTF-8 로 씀. 한글 Windows PowerShell 5.1 은 949 로 읽어 한글 주석 끝 선행 바이트가 줄바꿈을 삼킴 → 다음 줄 코드가 주석에 묻혀 L200 `}` 구문 오류, 첫 줄 전 exit 1. 템플릿 b587070(10-05)~. 돌던 옛 루프가 내려가면 새 루프가 못 뜸. 실측: 고치기 전 템플릿 205줄이 949 로 201줄(줄바꿈 4개 먹힘), 오류 1.
+- 수정: (1) 쓰기 경로 전부 BOM — daemon-updater `_ps1BomBytes`/`_writePs1Bom`/`_renderGuardianScript`(watchdog·start-daemon·Add-Content 복구·SAFE_MODE 복구·.safe-mode 복구·_regenerateBatFile), install.ps1 Write-GuardianScript·SAFE_MODE 복구·code-sync·watchdog-loop, clean-install.ps1 watchdog-loop, secure-collector orbit-sc-*.ps1. (2) 이중 방어: 두 템플릿 BOM + 949 모사로 줄바꿈 삼킴 10줄 끝에 ` .` + 코드 안 em-dash 4곳 ASCII. (3) 워커 시작 때 `_ensurePs1Bom` 이 ~/.orbit 의 start-daemon·watchdog·watchdog-loop·orbit-code-sync .ps1 에 BOM 만 앞에 붙임(내용 불변, 루프 안 내림). (4) guardian-watchdog exec 보고: 빈 결과도 `(no output; job=...)` 로 보고, Limit-WdText 2000자, Guardian-Report 를 ConvertTo-Json + UTF-8 바이트로(줄바꿈·한글로 JSON 깨지던 것).
+- PC 가 새 파일을 받는 시점(코드 확인): 워커 시작 3초 뒤 서버 버전 비교 → 다르면 즉시 pullAndRestart → _postUpdate 가 BOM 으로 다시 씀 → process.exit(0), 돌던 옛 루프가 새 워커를 띄움(루프는 안 내림). 켜진 채면 1시간마다 release-meta 비교 → 유휴 또는 30분 뒤 같은 경로. 그리고 새 코드 워커가 뜰 때마다 _repairStartDaemonPs1 → _ensurePs1Bom. 새 파일은 다음 루프 기동(재부팅·로그온·감시기 재기동)부터 읽힘.
+- 검색어: BOM 949 cp949 코드페이지 start-daemon.ps1 구문 오류 L200 exit 1 b587070 _ps1BomBytes _writePs1Bom _renderGuardianScript _ensurePs1Bom Write-GuardianScript Limit-WdText guardian-exec no output ps1-encoding-guard
+1. 작업 위치: `mindmap-viewer` / `cld/session0-guard` / `C:\Users\USER\mv-cld-session0-guard` / 초안 PR #189 (합치지 않음)
+2. 완료된 것: `src/daemon-updater.js`, `src/secure-collector.js`, `setup/guardian-start-daemon.ps1`, `setup/guardian-watchdog.ps1`, `setup/install.ps1`, `setup/clean-install.ps1`, `tests/unit/ps1-encoding-guard.test.js`(신규 26건: 모든 기계 15 + Windows 전용 11)
+3. 남은 할 일: 사장님 승인 뒤 18:20 이후 합치기 → 다음 날 아침 PC 를 새로 켠 뒤 수집 프로그램이 뜬 PC 수, daemon-health `session0` 수 확인. L0C2IOT 는 합친 뒤 워커가 새 코드로 뜨면 BOM 이 붙지만, 지금 루프가 없으므로 다음 로그온/감시기 기동 때 반영(원격 조치는 별도 승인)
+4. 검증 상태: 전체 jest 57/57 묶음 · 622/622 PASS(이번 추가 26, 기존 실패 0), PS 5.1 ParseFile 4개 템플릿 0 오류, 949 강제 디코드 두 템플릿 0 오류, install/clean-install Write-GuardianScript 실제 실행 바이트 BOM+0 오류. 미검증: 실제 PC 에서 아침 기동, OrbitCodeSync(git) 로만 코드가 바뀐 PC 의 재쓰기(워커 시작 BOM 치유로 보완), 저장소의 다른 BOM 없는 .ps1(import-config·install-bank·orbit-start·uninstall 은 BOM 없이 이미 구문 오류 — PC 배포 경로 아님, 미수정)
+5. 주의/잠금: 직원 PC 명령 0건 · 서버 설정·DB 쓰기 0건. 돌고 있는 루프를 내리는 동작 없음. 연결 목표: 직원 업무데이터 수집 안정화 / 학습 반영: 없음

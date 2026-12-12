@@ -112,3 +112,33 @@ describe('erp-change-link isStockAdjust', () => {
     expect(isStockAdjust(undefined)).toBe(false);
   });
 });
+
+describe('erp-change-link isExcelFileSave', () => {
+  const { isExcelFileSave } = require('../../src/erp-change-link');
+  test('화면 이름 빈 엑셀 파일 저장만 해당', () => {
+    expect(isExcelFileSave({ uia: { screen: '' }, ctx: '49-1 중국 원가자료.xlsx | 49-1 해상 HUB' })).toBe(true);
+    expect(isExcelFileSave({ uia: { screen: '' }, ctx: '49-1 중국 원가자료 - Excel' })).toBe(true);
+  });
+  test('전산 화면 이름이 있거나 엑셀 창이 아니면 대조 대상 유지', () => {
+    expect(isExcelFileSave({ uia: { screen: '확정' }, ctx: 'a.xlsx' })).toBe(false);
+    expect(isExcelFileSave({ uia: { screen: '' }, ctx: '화훼 관리 프로그램 v1.0.15' })).toBe(false);
+    expect(isExcelFileSave({ uia: {} })).toBe(false);
+  });
+});
+
+describe('erp-change-link isConfirmScreen', () => {
+  const { isConfirmScreen } = require('../../src/erp-change-link');
+  test('확정·확정 취소·종료는 대조 원천에 이력이 없어 not_covered 대상', () => {
+    for (const s of ['확정', '확정 취소', '확정취소', '종료']) expect(isConfirmScreen(s)).toBe(true);
+  });
+  test('다른 화면은 제외', () => {
+    for (const s of ['신규 주문 등록', '출고 분배', '', null]) expect(isConfirmScreen(s)).toBe(false);
+  });
+});
+
+describe('erp-change-link isNoLogScreen 사용자 화면', () => {
+  const { isNoLogScreen } = require('../../src/erp-change-link');
+  test('사용자 관리·사용자 등록은 대조 원천 없음 → not_covered', () => {
+    for (const s of ['사용자 관리', '사용자 등록']) expect(isNoLogScreen(s)).toBe(true);
+  });
+});

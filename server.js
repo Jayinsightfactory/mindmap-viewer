@@ -30,6 +30,7 @@ require('dotenv').config();
 const logger = require('./src/logger');
 const env    = require('./config/environment');
 const memMgr = require('./services/memory-manager');
+const intelExpiry = require('./src/intel-round-expiry');
 
 // ─── 전역 미처리 Promise 거부 안전망 (Node.js v24+ 크래시 방지) ────────────────
 process.on('unhandledRejection', (reason, promise) => {
@@ -58,21 +59,26 @@ const path         = require('path');
 const _eventValueJudge = require('./src/event-value-judge'); // /api/hook 저장 가치 판정(daemon.update 반복 컷)
 const { shared: _pcLinkCache, decideUserId: _decidePcUserId, splitProvisionalDaemons: _splitProvisionalDaemons, canAutoLink: _canAutoLink, planInlineThumbs: _planInlineThumbs, AUTO_LINK_GUARD_SQL: _AUTO_LINK_GUARD_SQL } = require('./src/pc-link-cache'); // [2026-11-23] hostname→번호 조회 캐시(PG 조회 실패 시 임시 번호 pc_ 누수 방지)
 const _daemonCmdQueue = require('./src/daemon-command-queue'); // [2026-10-21] 원격 명령 안전장치(만료·소비확인·중복억제·자동정리)
+const _memBounds = require('./src/memory-bounds');
+const { BoundedMap } = _memBounds;
 // rate-limit: 인메모리 구현 (express-rate-limit v8 Railway 프록시 호환 문제 대체)
-const _rlStore = new Map();
 const _RL_MAX_ENTRIES = 5000; // 메모리 상한
+const _rlStore = new BoundedMap({ maxEntries: _RL_MAX_ENTRIES, ttlMs: 30 * 60 * 1000 });
+_memBounds.registerCache('rateLimit', () => _rlStore.size, (now) => {
+  let removed = 0;
+  for (const [key, entry] of _rlStore) {
+    if (now > entry.resetAt) { _rlStore.delete(key); removed++; }
+  }
+  return removed + _rlStore.prune(now);
+});
 // 만료된 엔트리만 정리 (전체 리셋 대신 개별 만료 — 메모리 안정)
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of _rlStore) {
     if (now > entry.resetAt) _rlStore.delete(key);
   }
-  // 상한 초과 시 가장 오래된 절반 삭제
-  if (_rlStore.size > _RL_MAX_ENTRIES) {
-    const keys = [..._rlStore.keys()];
-    for (let i = 0; i < keys.length / 2; i++) _rlStore.delete(keys[i]);
-  }
-}, 60 * 1000); // 1분마다 정리
+  _rlStore.prune(now);
+}, 60 * 1000).unref(); // 1분마다 정리
 const rateLimit = ({ windowMs = 900000, max = 2000 } = {}) => (req, res, next) => {
   // 인증된 사용자는 토큰 기반 키 (같은 IP 공유 시 독립 카운트)
   const authToken = (req.headers.authorization || '').replace('Bearer ', '').trim();
@@ -701,14 +707,21 @@ app.get('/api/install-now.ps1', (req, res) => {
 app.use('/chrome-extension', express.static(path.join(__dirname, 'chrome-extension')));
 
 // ─── 로그인 브루트포스 방지 (15분 당 10회) ────────────────────────────────────
-const _loginStore = new Map();
+const _loginStore = new BoundedMap({ maxEntries: 2000, ttlMs: 30 * 60 * 1000 });
+_memBounds.registerCache('loginLimit', () => _loginStore.size, (now) => {
+  let removed = 0;
+  for (const [key, entry] of _loginStore) {
+    if (now > entry.resetAt) { _loginStore.delete(key); removed++; }
+  }
+  return removed + _loginStore.prune(now);
+});
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of _loginStore) {
     if (now > entry.resetAt) _loginStore.delete(key);
   }
-  if (_loginStore.size > 2000) _loginStore.clear();
-}, 60 * 1000);
+  _loginStore.prune(now);
+}, 60 * 1000).unref();
 const loginLimiter = (req, res, next) => {
   const key = `login:${req.body?.email || req.ip || 'unknown'}`;
   const windowMs = 15 * 60 * 1000;
@@ -733,7 +746,14 @@ const _sessionSecret = (() => {
   console.warn('[SECURITY] SESSION_SECRET 환경변수가 설정되지 않았습니다. 랜덤 시크릿 사용 중 — 프로덕션에서는 반드시 설정하세요.');
   return fallback;
 })();
+const _sessionStore = new session.MemoryStore();
+_memBounds.registerCache(
+  'sessions',
+  () => (_sessionStore.sessions ? Object.keys(_sessionStore.sessions).length : 0),
+  (now) => _memBounds.pruneSessionStore(_sessionStore, { maxSessions: 500, now })
+);
 app.use(session({
+  store:             _sessionStore,
   secret:            _sessionSecret,
   resave:            false,
   saveUninitialized: false,
@@ -758,21 +778,15 @@ app.use(oauthPassport.session());
  * @param {string} [channelFilter]  - 채널 ID 필터
  * @returns {{ nodes: Node[], edges: Edge[] }}
  */
-// ── 그래프 캐시 (5초 TTL) ─ 매 요청마다 전체 재빌드 방지 ──
-const _graphCache = new Map();
+// ── 그래프 캐시 (60초 TTL, LRU 10건) ─ 매 요청마다 전체 재빌드 방지 ──
 const GRAPH_CACHE_TTL = 60000; // 60초 캐시 (OOM 방지)
+const _graphCache = new BoundedMap({ maxEntries: 10, ttlMs: GRAPH_CACHE_TTL });
+_memBounds.registerCache('graphCache', () => _graphCache.size, (now) => _graphCache.prune(now));
 async function _getCachedGraph(key, builder) {
   const cached = _graphCache.get(key);
   if (cached && Date.now() - cached.ts < GRAPH_CACHE_TTL) return cached.graph;
   const graph = await builder();
   _graphCache.set(key, { graph, ts: Date.now() });
-  // 캐시 엔트리 10개 초과 시 전부 정리 (OOM 방지)
-  if (_graphCache.size > 10) {
-    const now = Date.now();
-    for (const [k, v] of _graphCache) { if (now - v.ts > GRAPH_CACHE_TTL) _graphCache.delete(k); }
-    // 그래도 많으면 전부 삭제
-    if (_graphCache.size > 10) _graphCache.clear();
-  }
   return graph;
 }
 
@@ -1199,7 +1213,9 @@ app.get('/api/daemon/nenova-ingest-config', async (req, res) => {
       userId = rows[0].user_id; userName = rows[0].name || '';
     }
   } catch (e) { return res.status(500).json({ enabled: false, reason: e.message }); }
-  res.json({ enabled: true, url, token, userId, userName, maxMB: 0, pollMin: 10 });
+  // 업무 파일 백필 조절(직원 PC 재시작 없이 최대 10분 안에 반영): DRIVE_BACKFILL_INTERVAL_SEC(5~600, 기본 20) / DRIVE_BACKFILL_PAUSED=1 이면 백필 멈춤(실시간 저장 파일은 계속)
+  const backfillIntervalSec = Number(process.env.DRIVE_BACKFILL_INTERVAL_SEC) || undefined, backfillPaused = process.env.DRIVE_BACKFILL_PAUSED === '1';
+  res.json({ enabled: true, url, token, userId, userName, maxMB: 0, pollMin: 10, backfillIntervalSec, backfillPaused });
 });
 
 // [2026-11-30 보안] 이 주소에는 자격 검사가 없어, 주소를 아는 누구나 서비스 계정 개인키(credentialsJson)를
@@ -1348,10 +1364,38 @@ const { sendUpdateEmail, sendPerfIssueEmail } = (() => { try { return require('.
 // → 사용자별 분리 큐 + 라운드로빈으로 교체: 한 사람이 폭주해도 다른 사람 슬롯을 뺏지 않는다.
 if (!global._visionQueueByUser) global._visionQueueByUser = new Map(); // userId → [items](오래된→최신), 상한 초과시 가장 오래된 것부터 버림
 const _VISION_PER_USER_MAX = 6; // 사용자당 보관 상한(이미지 최대 5MB 게이트 있음 — 워스트케이스도 힙 예산 안전)
+const _VISION_MAX_USERS = 40;
+const _VISION_QUEUE_MAX_BYTES = (parseInt(process.env.VISION_QUEUE_MAX_MB, 10) || 48) * 1024 * 1024;
+const _VISION_QUEUE_TTL_MS = 30 * 60 * 1000;
 // 레거시 배열도 병행 유지 — src/server-vision-worker.js·src/vision-processor.js·services/memory-manager.js가
 // ANTHROPIC_API_KEY 설정 시 이 배열을 직접 splice/shift로 소비하는 별도(현재 휴면) 유료 경로라 끊으면 안 됨.
 if (!global._visionImageQueue) global._visionImageQueue = [];
-const _VISION_LEGACY_MAX = 20;
+const _VISION_LEGACY_MAX = 10;
+const _VISION_LEGACY_MAX_BYTES = 16 * 1024 * 1024;
+_memBounds.registerCache(
+  'visionQueue',
+  () => _memBounds.getVisionQueueStats(global._visionQueueByUser),
+  (now) => _memBounds.enforceVisionQueueBounds(global._visionQueueByUser, {
+    maxUsers: _VISION_MAX_USERS,
+    maxPerUser: _VISION_PER_USER_MAX,
+    maxTotalBytes: _VISION_QUEUE_MAX_BYTES,
+    ttlMs: _VISION_QUEUE_TTL_MS,
+    now,
+    onEvict: (it) => _visionSpoolEvicted(it),
+  }).evicted
+);
+_memBounds.registerCache(
+  'visionLegacyQueue',
+  () => (Array.isArray(global._visionImageQueue) ? global._visionImageQueue.length : 0),
+  () => {
+    if (!process.env.ANTHROPIC_API_KEY && Array.isArray(global._visionImageQueue) && global._visionImageQueue.length > 0) {
+      const n = global._visionImageQueue.length;
+      global._visionImageQueue.length = 0;
+      return n;
+    }
+    return 0;
+  }
+);
 function _visionQueuePush(item) {
   const uid = item.userId || 'unknown';
   if (!global._visionQueueByUser.has(uid)) global._visionQueueByUser.set(uid, []);
@@ -1380,8 +1424,23 @@ function _visionQueuePush(item) {
     for (let i = 1; i < q.length - 1; i++) if ((q[i]._val ?? 1) < (q[idx]._val ?? 1)) idx = i;
     _visionSpoolEvicted(q.splice(idx, 1)[0]);
   }
-  global._visionImageQueue.push(item);
-  while (global._visionImageQueue.length > _VISION_LEGACY_MAX) global._visionImageQueue.shift();
+  _memBounds.enforceVisionQueueBounds(global._visionQueueByUser, {
+    maxUsers: _VISION_MAX_USERS,
+    maxPerUser: _VISION_PER_USER_MAX,
+    maxTotalBytes: _VISION_QUEUE_MAX_BYTES,
+    ttlMs: _VISION_QUEUE_TTL_MS,
+    onEvict: (it) => _visionSpoolEvicted(it),
+  });
+  // 레거시 배열은 ANTHROPIC_API_KEY가 실제로 설정돼 소비 경로가 활성일 때만 복제 (미설정 시 base64 좀비 점유 차단)
+  if (process.env.ANTHROPIC_API_KEY) {
+    global._visionImageQueue.push(item);
+    let legacyBytes = 0;
+    for (const it of global._visionImageQueue) legacyBytes += _memBounds.estimateBytes(it);
+    while (global._visionImageQueue.length > _VISION_LEGACY_MAX || (legacyBytes > _VISION_LEGACY_MAX_BYTES && global._visionImageQueue.length > 1)) {
+      const dropped = global._visionImageQueue.shift();
+      legacyBytes = Math.max(0, legacyBytes - _memBounds.estimateBytes(dropped));
+    }
+  }
 }
 // 장면 가치: 업무 도구(전산·엑셀·시트·PDF·드라이브·메일 첨부) 2 / 그 외 1 / 메신저 0, 입력 직후(keyboard_flush) +1 — 입력값이 화면에 남은 상태라 필드값이 읽힌다.
 const _VISION_MSGR_RE = /kakao|카카오|whatsapp|weixin|wechat|위챗|telegram|slack|discord/i;
@@ -1394,7 +1453,8 @@ function _visionItemValue(it) {
   if (it.trigger === 'keyboard_flush' && v > 0) v += 1;
   return v;
 }
-const _visionLastSpooled = new Map(); // userId → { key, at }
+const _visionLastSpooled = new BoundedMap({ maxEntries: 500, ttlMs: 60 * 60 * 1000 }); // userId → { key, at }
+_memBounds.registerCache('visionLastSpooled', () => _visionLastSpooled.size, (now) => _visionLastSpooled.prune(now));
 function _visionSpoolEvicted(it) {
   try {
     if (!it || !it.imageBase64 || !it.userId || it.userId === 'unknown') return;
@@ -1442,8 +1502,21 @@ function _visionQueueTake(n) {
 // ★보존 15분(2026-07-09): 캡처는 클릭 순간 즉시 큐잉되는데 그 클릭을 담은 keyboard.chunk는
 // 나중에 flush돼 도착함(캡처가 클릭보다 먼저 옴). 그래서 클릭 첨부는 push가 아니라 워커가 큐를
 // 가져가는 fetch 시점(/api/vision/queue)에 함 — 그땐 클릭이 다 도착해 있음. 버퍼는 그때까지 보존.
-if (!global._recentClicksByUser) global._recentClicksByUser = new Map(); // userId → [{t,x,y,app,win}] (최근 15분·최대 300개)
 const _CLICK_RETAIN_MS = 15 * 60 * 1000;
+if (!global._recentClicksByUser || !(global._recentClicksByUser instanceof BoundedMap)) {
+  global._recentClicksByUser = new BoundedMap({ maxEntries: 100, ttlMs: _CLICK_RETAIN_MS, slidingTtl: true }); // userId → [{t,x,y,app,win}] (최근 15분·최대 300개)
+}
+_memBounds.registerCache('recentClicksUsers', () => global._recentClicksByUser.size, (now) => {
+  const cutoff = now - _CLICK_RETAIN_MS;
+  let removed = 0;
+  for (const [uid, arr] of global._recentClicksByUser) {
+    if (!Array.isArray(arr)) { global._recentClicksByUser.delete(uid); removed++; continue; }
+    const kept = arr.filter(p => (p.t || 0) >= cutoff).slice(-300);
+    if (kept.length === 0) { global._recentClicksByUser.delete(uid); removed++; }
+    else if (kept.length !== arr.length) { global._recentClicksByUser.set(uid, kept); removed += arr.length - kept.length; }
+  }
+  return removed + global._recentClicksByUser.prune(now);
+});
 function _pushRecentClicks(uid, positions) {
   if (!uid || !Array.isArray(positions) || !positions.length) return;
   const arr = global._recentClicksByUser.get(uid) || [];
@@ -1459,26 +1532,34 @@ function _clicksForCapture(uid, captureTsMs) {
   return arr.filter(p => (p.t || 0) >= lo && (p.t || 0) <= hi).slice(-8);
 }
 
-// 힙 압력 모니터링 (460MB 힙 기준 — Railway Hobby 512MB 내 안정 운영)
+_memBounds.registerCache(
+  'daemonCommandHosts',
+  () => (global._daemonCommands ? Object.keys(global._daemonCommands).length : 0),
+  (now) => _memBounds.trimDaemonCommands(global._daemonCommands, { maxHosts: 100, maxPerHost: 25, maxAgeMs: 6 * 60 * 60 * 1000, now })
+);
+_memBounds.startPeriodicPrune(120000); // 2분마다 모든 바운디드 캐시 TTL 정리
+
+// 힙 압력 모니터링 (V8 설정 한도 기반 — 기본 1536MB 대응)
 let _heapPressure = false;
 setInterval(() => {
   const heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
-  _heapPressure = heapMB > 500;  // 768MB 힙 기준 — 500MB 이상 압박
-  if (heapMB > 550) {
-    console.warn(`[heap] 압력 감지: ${Math.round(heapMB)}MB — GC 강제 실행`);
+  const oldSpaceMB = _memBounds.resolveConfiguredOldSpaceMB() || 1536;
+  const warnMB = Math.min(Math.round(oldSpaceMB * 0.65), 1000);
+  const critMB = Math.min(Math.round(oldSpaceMB * 0.80), 1200);
+  _heapPressure = heapMB > warnMB;
+  if (heapMB > warnMB) {
+    console.warn(`[heap] 압력 감지: ${Math.round(heapMB)}MB / ${oldSpaceMB}MB — 만료 캐시 정리 및 GC 실행`);
+    _memBounds.pruneAll();
     if (global.gc) global.gc();
   }
-  if (heapMB > 650) {
-    console.error(`[heap] 위험: ${Math.round(heapMB)}MB — 캐시 정리 후 GC`);
-    // 오래된 daemon commands 정리
+  if (heapMB > critMB) {
+    console.error(`[heap] 위험: ${Math.round(heapMB)}MB / ${oldSpaceMB}MB — 캐시 정리 후 GC`);
     if (global._daemonCommands) {
-      Object.keys(global._daemonCommands).forEach(k => {
-        if (global._daemonCommands[k].length > 10) global._daemonCommands[k] = global._daemonCommands[k].slice(-5);
-      });
+      _memBounds.trimDaemonCommands(global._daemonCommands, { maxHosts: 50, maxPerHost: 5 });
     }
     if (global.gc) global.gc();
   }
-}, 30000);
+}, 30000).unref();
 
 // ─── 학습 분석 API ──────────────────────────────────────────────────────────
 const workLearner = (() => { try { return require('./src/work-learner'); } catch { return null; } })();
@@ -1494,7 +1575,7 @@ if (reportSheet && process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {
 }
 
 // GET /api/admin/pc-list — 이벤트 DB에 있는 모든 고유 PC 호스트명 목록
-app.get('/api/admin/pc-list', async (req, res) => {
+app.get('/api/admin/pc-list', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const { rows } = await pool.query(
@@ -1514,7 +1595,7 @@ app.get('/api/admin/pc-list', async (req, res) => {
 // GET /api/admin/install-diag — 설치 시점 환경진단(install.diag) 호스트별 최신 1건
 // [2026-06-18] "이 PC가 다른 PC와 뭐가 다른지"(백신/uiohook/자동시작) 원격 확인용.
 // ?hostname=X 주면 그 PC만. install.ps1이 설치 끝에 install.diag 이벤트를 보냄.
-app.get('/api/admin/install-diag', async (req, res) => {
+app.get('/api/admin/install-diag', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const host = req.query.hostname;
@@ -1539,7 +1620,7 @@ app.get('/api/admin/install-diag', async (req, res) => {
 
 // GET /api/admin/raw-events?type=X&hostname=Y&limit=N — 임의 타입 이벤트의 원본 data_json 조회
 // learning/logs가 고정스키마로 커스텀 필드를 버리는 문제 우회 (screen.diag/daemon.screendiag 등 진단용).
-app.get('/api/admin/raw-events', async (req, res) => {
+app.get('/api/admin/raw-events', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const type = req.query.type;
@@ -1567,7 +1648,7 @@ app.get('/api/admin/raw-events', async (req, res) => {
 // GET /api/admin/capture-health — PC별 화면캡처/Python 실태 요약
 //   신뢰성 있게 도착하는 daemon.screendiag(screen-selftest) 이벤트로 PC별 최신 상태를 판정.
 //   Python 자동설치 완료보고(detached PS)는 유실될 수 있어, "via pil" 캡처 도착 자체를 Python OK 신호로 씀.
-app.get('/api/admin/capture-health', async (req, res) => {
+app.get('/api/admin/capture-health', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const hours = Math.min(parseInt(req.query.hours) || 24, 168);
@@ -1651,12 +1732,15 @@ app.get('/api/admin/kakao-intel', async (req, res) => {
     const hours = Math.min(parseInt(req.query.hours) || 720, 2160);
     // [2026-07-31] 캐시 — kakao.intel 5000건 집계가 무거워(>100s) 관리자뷰 502/타임아웃. 5분 인메모리 TTL.
     // (프리컴퓨트를 events 영속으로 시도했으나 events 테이블 되읽기가 더 느려 롤백 — 단순 캐시가 정답.)
-    if (!global._kiCache) global._kiCache = new Map();
+    if (!global._kiCache || !(global._kiCache instanceof BoundedMap)) {
+      global._kiCache = new BoundedMap({ maxEntries: 8, ttlMs: 300000 });
+      _memBounds.registerCache('kakaoIntelCache', () => global._kiCache.size, (now) => global._kiCache.prune(now));
+    }
     const _kiKey = `ki|${hours}`;
     const _kiHit = global._kiCache.get(_kiKey);
     if (_kiHit && Date.now() - _kiHit.ts < 300000) return res.json(_kiHit.data);
     const _kiOrig = res.json.bind(res);
-    res.json = (obj) => { if (obj && !obj.error) { global._kiCache.set(_kiKey, { ts: Date.now(), data: obj }); if (global._kiCache.size > 40) global._kiCache.delete(global._kiCache.keys().next().value); } return _kiOrig(obj); };
+    res.json = (obj) => { if (obj && !obj.error) { global._kiCache.set(_kiKey, { ts: Date.now(), data: obj }); } return _kiOrig(obj); };
     const { rows } = await pool.query(
       `SELECT data_json, timestamp FROM events WHERE type='kakao.intel'
         AND timestamp::timestamptz > NOW() - ($1 || ' hours')::interval
@@ -1740,11 +1824,9 @@ app.get('/api/admin/kakao-intel', async (req, res) => {
       return clusters.map(c => ({ rule: c.rule, count: c.count, variants: c.variants })).sort((a, b) => b.count - a.count);
     }
     // [2026-11-02] 차수 지난 미해결 = 만료(사실상 종결) — 미해결 목록에서 분리. 차수 대번호≈ISO 주차, 2주 이상 지나면 만료
-    const _kst = new Date(Date.now() + 9 * 3600e3); const _jan4 = new Date(Date.UTC(_kst.getUTCFullYear(), 0, 4));
-    const _curWk = Math.ceil(((_kst - _jan4) / 864e5 + ((_jan4.getUTCDay() + 6) % 7) + 1) / 7);
+    const _curWk = intelExpiry.isoWeekKst(Date.now());
     for (const it of issueList) {
-      const m = /^(d{1,2})-/.exec(String(it.seq || '')); const wk = m ? +m[1] : null;
-      it.expired = !it.resolved && wk != null && (wk > _curWk + 10 || _curWk - wk >= 2);
+      it.expired = !it.resolved && intelExpiry.isExpiredRound(it.seq, _curWk);
     }
     const issuesResolved = issueList.filter(i => i.resolved).length;
     const issuesExpired = issueList.filter(i => i.expired).length;
@@ -1779,7 +1861,7 @@ app.get('/api/admin/perf-issues', (req, res) => {
 });
 
 // GET /api/admin/all-users — 등록된 모든 사용자 목록 (관리자용)
-app.get('/api/admin/all-users', async (req, res) => {
+app.get('/api/admin/all-users', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const { rows } = await pool.query(
@@ -1816,7 +1898,7 @@ app.get('/api/admin/workspaces', async (req, res) => {
 });
 
 // POST /api/admin/workspace-add-member — 사용자를 워크스페이스에 직접 추가
-app.post('/api/admin/workspace-add-member', async (req, res) => {
+app.post('/api/admin/workspace-add-member', _adminGate.middleware, async (req, res) => {
   try {
     const { workspaceId, userId, role = 'member', teamName = '' } = req.body || {};
     if (!workspaceId || !userId) return res.status(400).json({ error: 'workspaceId, userId 필수' });
@@ -1833,7 +1915,7 @@ app.post('/api/admin/workspace-add-member', async (req, res) => {
 });
 
 // POST /api/admin/setup-nenova — nenova 워크스페이스 PG 재생성 (일회성)
-app.post('/api/admin/setup-nenova', async (req, res) => {
+app.post('/api/admin/setup-nenova', _adminGate.middleware, async (req, res) => {
   try {
     const pool = dbModule.getDb();
     const ownerId = 'MNH03H73690BB2CD82'; // jaeyong lim (dlaww584@gmail.com)
@@ -2164,7 +2246,7 @@ const captureTimingLearner = (() => {
 })();
 
 // POST /api/learning/capture-timing — 수동 분석 실행 (관리자)
-app.post('/api/learning/capture-timing', async (req, res) => {
+app.post('/api/learning/capture-timing', _adminGate.middleware, async (req, res) => {
   if (!captureTimingLearner) return res.status(503).json({ error: 'capture-timing-learner 미로드' });
   try {
     const pool = dbModule.getDb();
@@ -2968,7 +3050,7 @@ app.get('/api/daemon/check-hostname', async (req, res) => {
 
 // POST /api/daemon/force-update — 모든 데몬에 즉시 업데이트 명령 전송
 // admin secret 인증 — commands 큐(daemon-updater용) + hook 응답(구버전용) 동시 처리
-app.post('/api/daemon/force-update', async (req, res) => {
+app.post('/api/daemon/force-update', _adminGate.middleware, async (req, res) => {
   const { enabled } = req.body || {};
   // enabled가 명시적으로 전달되지 않으면 현재 상태 반환만
   if (typeof enabled !== 'undefined') {
@@ -3002,7 +3084,7 @@ app.post('/api/daemon/force-update', async (req, res) => {
 // POST /api/daemon/force-restart — 모든 데몬에 즉시 restart 명령 (idle wait 우회)
 // 'update' 명령은 idle-aware로 30분까지 대기하지만 'restart'는 즉시 process.exit → bat 재시작
 // 호스트별 consumedHosts Set으로 1회만 처리되도록 안전화
-app.post('/api/daemon/force-restart', async (req, res) => {
+app.post('/api/daemon/force-restart', _adminGate.middleware, async (req, res) => {
   if (!global._daemonCommands) global._daemonCommands = {};
   if (!global._daemonCommands['ALL']) global._daemonCommands['ALL'] = [];
   global._daemonCommands['ALL'].push({
@@ -3017,7 +3099,7 @@ app.post('/api/daemon/force-restart', async (req, res) => {
 
 // POST /api/daemon/clear-commands — ALL 큐 즉시 비우기 (안전 차단용)
 // 잘못된 명령이 등록되어 데몬이 무한 restart loop에 빠지는 경우 긴급 복구
-app.post('/api/daemon/clear-commands', async (req, res) => {
+app.post('/api/daemon/clear-commands', _adminGate.middleware, async (req, res) => {
   const before = (global._daemonCommands && global._daemonCommands['ALL'] || []).length;
   if (global._daemonCommands) {
     global._daemonCommands['ALL'] = [];
@@ -3129,8 +3211,13 @@ app.get('/api/daemon/verify-install', async (req, res) => {
 
 // GET /api/admin/daemon-health — 모든 등록된 데몬의 최신 heartbeat + 모듈별 상태
 // 각 사용자별 최근 daemon.heartbeat 1건씩 조회 → healthy/degraded/silent 자동 판정
+// [2026-12-03 보안] 직원 이름·이메일이 로그인 없이 나가던 것을 막음 — 관리자 자격이 있을 때만 PC별 상세(이름·이메일·호스트명 포함),
+// 그 밖에는 이름·이메일·호스트명이 없는 집계(summary·total)만 돌려준다(허브 KPI·원격 안전점검 스크립트가 쓰는 값). 집계는 30초 캐시.
+let _dhPublicCache = { ts: 0, body: null };
 app.get('/api/admin/daemon-health', async (req, res) => {
   try {
+    const _dhAdmin = (await _adminGate.check(req)) === 0;
+    if (!_dhAdmin && _dhPublicCache.body && Date.now() - _dhPublicCache.ts < 30000) return res.json(_dhPublicCache.body);
     const _pool = dbModule.getDb ? dbModule.getDb() : null;
     if (!_pool) return res.status(500).json({ error: 'db not available' });
     // DISTINCT ON (user_id) 각 사용자 최신 heartbeat 1건
@@ -3177,6 +3264,8 @@ app.get('/api/admin/daemon-health', async (req, res) => {
         egress:     data.egress || null,       // 유출 이력 감시 통계 (copy/print/email/webupload/kakao/sent/failed/queued)
         state:    verdict,
         codeVersion: data.codeVersion || null, // git HEAD(8) — 각 PC 코드세대(최신 여부)
+        runContext: data.runContext || null,   // [2026-12-10] 세션 번호·SYSTEM 여부(사용자 이름 없음)
+        session0: !!(data.runContext && data.runContext.inputCapable === false), // 세션 0/SYSTEM = 키보드·캡처 불가
         modules:  data.modules || {},
         heartbeatAt: r.timestamp,
         secondsSinceHeartbeat: sinceHb,
@@ -3191,7 +3280,14 @@ app.get('/api/admin/daemon-health', async (req, res) => {
       if (summary[d.state] !== undefined) summary[d.state]++;
       else summary.unknown++;
     }
-    res.json({ ok: true, summary, total: daemons.length, daemons, provisional, pcLinkCache: _pcLinkCache.getStats() });
+    // [2026-12-10] 세션 0(SYSTEM) 에서 도는 PC 수 — 켜져 있어도 키보드·캡처가 0 이 되는 PC 를 바로 보이게
+    const session0 = daemons.filter(d => d.session0 && d.state !== 'dead').length;
+    if (!_dhAdmin) {
+      _dhPublicCache = { ts: Date.now(), body: { ok: true, summary, total: daemons.length, session0, restricted: true } };
+      return res.json(_dhPublicCache.body);
+    }
+    const session0Hosts = daemons.filter(d => d.session0 && d.state !== 'dead').map(d => ({ hostname: d.hostname, sessionId: d.runContext?.sessionId ?? null, isSystem: !!d.runContext?.isSystem, heartbeatAt: d.heartbeatAt }));
+    res.json({ ok: true, summary, total: daemons.length, session0, session0Hosts, daemons, provisional, pcLinkCache: _pcLinkCache.getStats() });
   } catch (e) {
     console.error('[admin/daemon-health] error:', e.message);
     res.status(500).json({ error: e.message });
@@ -3501,7 +3597,7 @@ app.get('/api/install/verify', async (req, res) => {
 
 // GET /api/admin/daemon-log?hostname=xxx&type=daemon|install — 데몬 PC의 로그 직접 조회
 // 데몬이 시작 시마다 daemon.log.snapshot 이벤트로 보낸 최근 200줄을 반환
-app.get('/api/admin/daemon-log', async (req, res) => {
+app.get('/api/admin/daemon-log', _adminGate.middleware, async (req, res) => {
   try {
     const hostname = req.query.hostname || '';
     const logType = req.query.type || 'daemon';
@@ -3547,7 +3643,7 @@ app.get('/api/admin/daemon-log', async (req, res) => {
 // 1. orbit_pc_links upsert (register endpoint가 1순위로 조회)
 // 2. fixHistory=true이면 잘못 매핑된 events.user_id를 정정
 // (인증: 관리자만 사용 — 호출 시 즉시 비활성화 권장)
-app.post('/api/admin/repair-pc-mapping', async (req, res) => {
+app.post('/api/admin/repair-pc-mapping', _adminGate.middleware, async (req, res) => {
   try {
     const { hostname, userId, fixHistory } = req.body || {};
     if (!hostname || !userId) {
@@ -3647,10 +3743,11 @@ app.post('/api/admin/reassign-events', async (req, res) => {
 });
 
 // POST /api/daemon/command — 관리자가 데몬에 명령 전송 (인증 필수)
-app.post('/api/daemon/command', (req, res) => {
+app.post('/api/daemon/command', async (req, res) => {
   // ADMIN_SECRET body 파라미터로도 허용 (CLI 편의)
   const _secretOk = process.env.ADMIN_SECRET && (req.body || {}).secret === process.env.ADMIN_SECRET;
-  const { user, isAdmin: _adminOk } = resolveAdmin(req);
+  const { user, isAdmin: _adminSync } = resolveAdmin(req);
+  const _adminOk = _adminSync || await isAdminReqAsync(req); // PG 에만 있는 관리자 토큰도 인정(사장님 명령이 막히지 않게)
   if (!_secretOk && !_adminOk) {
     if (!user) return res.status(401).json({ error: 'unauthorized' });
     return res.status(403).json({ error: 'admin only' });
@@ -3742,7 +3839,8 @@ app.post('/api/daemon/governor/force', (req, res) => {
 // { hostname, userId } → 해당 PC의 .orbit-config.json에 token 업데이트 명령 전송
 app.post('/api/admin/push-token', async (req, res) => {
   const _rawTok = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  const { user, isAdmin: _adminOk } = resolveAdmin(req);
+  const { user, isAdmin: _adminSync } = resolveAdmin(req);
+  const _adminOk = _adminSync || await isAdminReqAsync(req); // PG 에만 있는 관리자 토큰도 인정
   const _secretOk = process.env.ADMIN_SECRET && (req.body || {}).secret === process.env.ADMIN_SECRET;
   const _masterOk = env.isMasterToken(_rawTok);
   if (!_secretOk && !_adminOk && !_masterOk) {
@@ -3803,7 +3901,7 @@ app.post('/api/admin/push-token', async (req, res) => {
 // body: { hostnames: ['PC1','PC2',...], command: 'powershell cmd', action: 'exec'|'restart' }
 app.post('/api/admin/push-exec', async (req, res) => {
   const _rawTok = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  const { isAdmin: _adminOk } = resolveAdmin(req);
+  const _adminOk = await isAdminReqAsync(req); // resolveAdmin 포함 + PG 에만 있는 관리자 토큰
   if (!env.isMasterToken(_rawTok) && !_adminOk) return res.status(403).json({ error: 'forbidden' });
 
   const { hostnames, command, action = 'exec' } = req.body || {};
@@ -4190,7 +4288,10 @@ app.post('/api/hook', async (req, res) => {
     try {
       const _pgPool = dbModule.getDb ? dbModule.getDb() : null;
       if (_pgPool && process.env.DATABASE_URL) {
-        if (!global._hostUserCache) global._hostUserCache = new Map();
+        if (!global._hostUserCache || !(global._hostUserCache instanceof BoundedMap)) {
+          global._hostUserCache = new BoundedMap({ maxEntries: 500, ttlMs: 30 * 60 * 1000 });
+          _memBounds.registerCache('hostUserCache', () => global._hostUserCache.size, (now) => global._hostUserCache.prune(now));
+        }
         const hosts = [...new Set(events
           .filter(e => (e.type === 'screen.analyzed' || e.type === 'screen.skipped') && e.data && e.data.hostname)
           .map(e => String(e.data.hostname).toLowerCase()))];
@@ -4546,7 +4647,10 @@ app.post('/api/hook', async (req, res) => {
 
     // ── 활동 자동 분류 디바운스 (userId당 5분 쿨다운) ──────────────────────
     if (_isPg && hookUserId && hookUserId !== 'local') {
-      if (!global._classifyDebounce) global._classifyDebounce = new Map();
+      if (!global._classifyDebounce || !(global._classifyDebounce instanceof BoundedMap)) {
+        global._classifyDebounce = new BoundedMap({ maxEntries: 500, ttlMs: 15 * 60 * 1000 });
+        _memBounds.registerCache('classifyDebounce', () => global._classifyDebounce.size, (now) => global._classifyDebounce.prune(now));
+      }
       const _lastClassify = global._classifyDebounce.get(hookUserId) || 0;
       if (Date.now() - _lastClassify > 5 * 60 * 1000) {
         global._classifyDebounce.set(hookUserId, Date.now());
@@ -4591,7 +4695,10 @@ app.post('/api/hook', async (req, res) => {
           // hostname 이 있는 tracker_pings 는 SQLite authDb(아래 upsert 대상)뿐 — PG tracker_pings 는 (user_id,last_ping)만 있어
           // 예전 PG 조회는 hook 마다 "column hostname does not exist" 에러(초당 수 건)였다. 같은 PC 충돌 기록은 6시간에 1번만.
           const _authDbPing = require('./src/auth').getDb();
-          if (!global._pcConflictSeen) global._pcConflictSeen = new Map();
+          if (!global._pcConflictSeen || !(global._pcConflictSeen instanceof BoundedMap)) {
+            global._pcConflictSeen = new BoundedMap({ maxEntries: 500, ttlMs: 6 * 60 * 60 * 1000 });
+            _memBounds.registerCache('pcConflictSeen', () => global._pcConflictSeen.size, (now) => global._pcConflictSeen.prune(now));
+          }
           const _lastConflict = global._pcConflictSeen.get(hookHostname) || 0;
           if (_authDbPing?.prepare && Date.now() - _lastConflict > 6 * 60 * 60 * 1000) {
             const _prevPing = _authDbPing.prepare(
@@ -4739,6 +4846,9 @@ app.get('/health', (req, res) => {
       sessions:  stats.sessionCount,
       channels:  channelClients.size,
       clients:   wss.clients.size,
+      memory:    _memBounds.getMemoryDiagnostics({
+        heapPressure: _heapPressure || (memMgr && typeof memMgr.isUnderPressure === 'function' ? memMgr.isUnderPressure() : false),
+      }),
       timestamp: new Date().toISOString(),
     });
   } catch (e) {
@@ -5813,7 +5923,7 @@ app.get('/api/admin/member-sessions', async (req, res) => {
 
 // ─── 전체 사용자 목록 (관리자 전용) ─────────────────────────────────────────
 // Railway PG + 로컬 SQLite 양쪽에서 실제 등록 유저 조회
-app.get('/api/admin/all-users', async (req, res) => {
+app.get('/api/admin/all-users', _adminGate.middleware, async (req, res) => {
   try {
     const { user, isAdmin: _adminOk } = resolveAdmin(req);
     if (!user && !_adminOk) return res.status(401).json({ error: 'unauthorized' });
@@ -8127,9 +8237,8 @@ app.get('/api/admin/maintenance-log', async (req, res) => {
 //         각 daemon-updater._checkCycle(60초 주기)이 받아서 pullAndRestart.
 //         STALE(24h+ 조용한) PC는 daemon이 죽어있어 무시 (수동 재설치 필요).
 // ═══════════════════════════════════════════════════════════════════════════
-app.post('/api/admin/force-update-all', async (req, res) => {
-  const master = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!master || !master.startsWith('orbit_')) return res.status(401).json({ error: 'master token required' });
+app.post('/api/admin/force-update-all', _adminGate.middleware, async (req, res) => {
+  // [2026-12-03 보안] 직원용 orbit_ 토큰도 통과하던 접두사 검사를 관리자 게이트(_adminGate)로 교체
   const maxAgeHours = parseInt(req.query.maxAgeHours || req.body?.maxAgeHours || '24', 10);
   const dryRun = req.query.dryRun === '1' || req.body?.dryRun === true;
   try {
@@ -8187,7 +8296,7 @@ app.post('/api/admin/force-update-all', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // force-update-all과 달리 시간 제한 없음 — 단 한번이라도 접속 이력 있는 PC 전체 대상.
 // 데몬이 꺼진 PC도 다음 부팅 시 AtLogOn → daemon 시작 → 60s 내 명령 소비 → 자동 재설치.
-app.post('/api/admin/force-reinstall-all', async (req, res) => {
+app.post('/api/admin/force-reinstall-all', _adminGate.middleware, async (req, res) => {
   // Phase 0: reinstall 영구 금지
   return res.status(410).json({
     error: 'reinstall permanently disabled',
@@ -9141,7 +9250,7 @@ app.post('/api/automation/generate', async (req, res) => {
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/automation/test', async (req, res) => {
+app.post('/api/automation/test', _adminGate.middleware, async (req, res) => {
   try {
     const { hostname, script, action = 'run-script' } = req.body;
     if (!hostname || !script) return res.status(400).json({ error: 'hostname, script 필요' });
@@ -9307,6 +9416,8 @@ try {
 } catch(e) { console.warn('[mount] context-engine:', e.message); }
 
 // ─── 데이터 인텔리전스 (데이터 파이프라인 품질 평가 + 자가발전 에이전트) ─────────
+// [2026-12-03 보안] evolve 는 권고를 capture-config 명령으로 PC 에 적용하므로 관리자만(다음 미들웨어로 이어짐)
+app.post('/api/data-intel/evolve', _adminGate.middleware);
 try {
   app.use('/api/data-intel', require('./routes/data-intelligence')({
     pool: dbModule.getDb(),
@@ -10458,7 +10569,8 @@ async function startServer() {
   // ── Daemon Watchdog: 5분마다 heartbeat 스캔, silent 데몬 자동 재시작 ──────
   // silent > 10분: 해당 hostname에 restart 명령 자동 등록 (1회만, 후속 복구 대기)
   // state = 'degraded' (모듈 1개 이상 죽음): 로그만 (자동 개입 안 함 — 재시작이 답이 아닐 수 있음)
-  const _watchdogRecentlyKicked = new Map(); // hostname → last kick ts
+  const _watchdogRecentlyKicked = new BoundedMap({ maxEntries: 500, ttlMs: 60 * 60 * 1000 }); // hostname → last kick ts
+  _memBounds.registerCache('watchdogKicked', () => _watchdogRecentlyKicked.size, (now) => _watchdogRecentlyKicked.prune(now));
   const _WATCHDOG_KICK_COOLDOWN_MS = 30 * 60 * 1000; // 같은 호스트는 30분에 1회만 kick
   setInterval(async () => {
     try {
