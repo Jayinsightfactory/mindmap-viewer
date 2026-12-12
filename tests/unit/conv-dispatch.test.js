@@ -1,0 +1,280 @@
+'use strict';
+/**
+ * conv-dispatch.test.js — 「대화 전달 관제」 공용 상태·작업 큐 (2026-12-12)
+ *
+ * 확인하는 것
+ *   1) 자물쇠: 수신 토큰(운영 PC·미니앱) 또는 관리자 토큰만. 그 밖은 401.
+ *   2) 상태: 방 별칭은 한 방만 바꿔도 다른 방 별칭이 살아 있다(두 화면이 서로 덮어쓰지 않는다).
+ *   3) 번역 캐시: 같은 문장 해시는 한 벌만, 두 화면이 같은 값을 받는다.
+ *   4) 작업 큐: 만들기 → 워커가 한 번만 가져감 → 결과 → 목표 방 업로드 표시.
+ *   5) 템플릿: 버튼 추가·수정·지우기(지운 것은 목록에서 빠진다).
+ *   6) SQL: 표를 만들고, 큐에서 꺼낼 때 조건부 UPDATE(동시에 두 워커가 못 가져감)를 쓴다.
+ */
+const crypto = require('crypto');
+const express = require('express');
+const request = require('supertest');
+const createRouter = require('../../routes/conv-dispatch');
+
+const TOKEN = 'test-dispatch-token';
+const TOKEN_SHA = crypto.createHash('sha256').update(TOKEN).digest('hex');
+
+function memoryStore() {
+  const state = new Map();
+  const trans = new Map();
+  const history = [];
+  const templates = new Map();
+  const jobs = new Map();
+  let seq = 0;
+  const jobRow = (job) => ({ ...job });
+  return {
+    state, trans, history, templates, jobs,
+    async ensureTables() {},
+    async readState() { return Object.fromEntries(state); },
+    async writeState(k, v) { state.set(k, v); },
+    async getTrans(hashes) {
+      const out = {};
+      for (const h of hashes) if (trans.has(h)) out[h] = trans.get(h);
+      return out;
+    },
+    async putTrans(items) {
+      for (const item of items) trans.set(item.h, { ko: item.ko, lang: item.lang || '' });
+      return items.length;
+    },
+    async listHistory(limit) { return history.slice(-limit).reverse(); },
+    async addHistory(entry) { history.push(entry); return history.length; },
+    async listTemplates({ includeDeleted = false } = {}) {
+      return [...templates.values()].filter((t) => includeDeleted || !t.deleted);
+    },
+    async putTemplate(t) { templates.set(t.id, { ...t, deleted: false }); return true; },
+    async deleteTemplate(id) {
+      const t = templates.get(id);
+      if (!t || t.deleted) return 0;
+      templates.set(id, { ...t, deleted: true });
+      return 1;
+    },
+    async createJob(job) {
+      const row = { ...job, status: 'queued', requested_at: new Date().toISOString() };
+      jobs.set(job.id, row);
+      return jobRow(row);
+    },
+    async getJob(id) { return jobs.has(id) ? jobRow(jobs.get(id)) : null; },
+    async listJobs({ status, limit = 30 }) {
+      return [...jobs.values()].filter((j) => !status || j.status === status).slice(-limit).reverse().map(jobRow);
+    },
+    async claimNextJob(worker) {
+      const next = [...jobs.values()].filter((j) => j.status === 'queued')
+        .sort((a, b) => String(a.requested_at).localeCompare(String(b.requested_at)))[0];
+      if (!next) return null;
+      next.status = 'running';
+      next.worker = worker;
+      return jobRow(next);
+    },
+    async claimJob(id, worker) {
+      const job = jobs.get(id);
+      if (!job || job.status !== 'queued') return null;
+      job.status = 'running';
+      job.worker = worker;
+      return jobRow(job);
+    },
+    async finishJob(id, patch) {
+      const job = jobs.get(id);
+      if (!job) return null;
+      Object.assign(job, { ...patch, status: patch.status, result: patch.result_sha256 ? { sha256: patch.result_sha256, name: patch.result_name, summary: patch.result_summary } : null });
+      return jobRow(job);
+    },
+    async markSent(id, { state: sentState, reason }) {
+      const job = jobs.get(id);
+      if (!job) return null;
+      job.status = sentState === 'blocked' ? 'done' : 'sent';
+      job.send_state = sentState;
+      job.send_reason = reason;
+      return jobRow(job);
+    },
+    _seq: () => { seq += 1; return seq; },
+  };
+}
+
+function appWith(store, extra = {}) {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/conv-dispatch', createRouter({ store, importTokenSha256: TOKEN_SHA, now: () => new Date('2026-12-12T04:00:00Z'), ...extra }));
+  return app;
+}
+
+describe('대화 전달 관제 공용 상태', () => {
+  let store;
+  let api;
+  beforeEach(() => {
+    store = memoryStore();
+    api = appWith(store);
+  });
+
+  test('자물쇠 — 토큰이 없으면 401, 수신 토큰이면 통과', async () => {
+    expect((await request(api).get('/api/conv-dispatch/state')).status).toBe(401);
+    expect((await request(api).get('/api/conv-dispatch/state').set('Authorization', 'Bearer nope')).status).toBe(401);
+    const ok = await request(api).get('/api/conv-dispatch/state').set('Authorization', `Bearer ${TOKEN}`);
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ ok: true, labels: {}, watch: { saved: false, rooms: [] } });
+  });
+
+  test('관리자 토큰(adminOk=0)도 통과한다 — 네노바 웹은 사장님 토큰을 쓴다', async () => {
+    const adminApi = appWith(store, { adminOk: async (req) => (req.headers.authorization === 'Bearer owner' ? 0 : 401) });
+    expect((await request(adminApi).get('/api/conv-dispatch/state').set('Authorization', 'Bearer owner')).status).toBe(200);
+  });
+
+  test('방 별칭은 한 방만 바꿔도 다른 방 별칭이 남는다', async () => {
+    await request(api).post('/api/conv-dispatch/label').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ channel: 'kakao', room: '수입방', label: '수입' }).expect(200);
+    const second = await request(api).post('/api/conv-dispatch/label').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ channel: 'whatsapp', room: '[NENOVA] BOGOTA AVIONES', label: '보고타' }).expect(200);
+    expect(second.body.labels).toEqual({ 'kakao|수입방': '수입', 'whatsapp|[NENOVA] BOGOTA AVIONES': '보고타' });
+    // 실제 이름과 같은 별칭은 지운다
+    const cleared = await request(api).post('/api/conv-dispatch/label').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ channel: 'kakao', room: '수입방', label: '수입방' }).expect(200);
+    expect(cleared.body.labels).toEqual({ 'whatsapp|[NENOVA] BOGOTA AVIONES': '보고타' });
+  });
+
+  test('감시 방·기본 대상은 보낸 키만 바뀐다(서로 덮어쓰지 않는다)', async () => {
+    await request(api).patch('/api/conv-dispatch/state').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ watch: [{ channel: 'kakao', room: '수입방' }, { channel: 'kakao', room: '수입방' }, { channel: 'kakao', room: '영업방' }] })
+      .expect(200);
+    const after = await request(api).patch('/api/conv-dispatch/state').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ target_room: '수입방' }).expect(200);
+    expect(after.body.changed).toEqual(['target_room']);
+    const state = (await request(api).get('/api/conv-dispatch/state').set('Authorization', `Bearer ${TOKEN}`)).body;
+    expect(state.watch.rooms).toEqual([{ channel: 'kakao', room: '수입방' }, { channel: 'kakao', room: '영업방' }]);
+    expect(state.target_room).toBe('수입방');
+    expect((await request(api).patch('/api/conv-dispatch/state').set('Authorization', `Bearer ${TOKEN}`).send({}).expect(400)).body.error)
+      .toBe('nothing to change');
+  });
+
+  test('번역 캐시 — 같은 문장 해시는 한 벌, 두 화면이 같은 값을 받는다', async () => {
+    const h = crypto.createHash('sha256').update('Hola').digest('hex');
+    await request(api).post('/api/conv-dispatch/trans').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ items: [{ h, ko: '안녕하세요', lang: 'es' }, { h: 'bad', ko: '무시' }] }).expect(200);
+    const got = await request(api).get(`/api/conv-dispatch/trans?h=${h},ffff`).set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    expect(got.body.items).toEqual({ [h]: { ko: '안녕하세요', lang: 'es' } });
+  });
+
+  test('작업 큐 — 만들기 → 한 번만 가져감 → 결과 → 목표 방 업로드', async () => {
+    const created = await request(api).post('/api/conv-dispatch/jobs').set('Authorization', `Bearer ${TOKEN}`)
+      .send({
+        channel: 'wechat', room: 'Cloud 대행 云研一韩国发货', source_message_id: 'm-1',
+        media_sha256: 'a'.repeat(64), filename: '48-2.xlsx',
+        instruction: '품목·수량을 도착원가 표로 정리해', target_channel: 'kakao', target_room: '수입방',
+      }).expect(201);
+    expect(created.body.job.status).toBe('queued');
+
+    const first = await request(api).post('/api/conv-dispatch/jobs/next').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ worker: 'ops-pc' }).expect(200);
+    expect(first.body.job.id).toBe(created.body.job.id);
+    expect(first.body.job.status).toBe('running');
+    // 두 번째 워커는 같은 작업을 또 가져가지 않는다
+    const second = await request(api).post('/api/conv-dispatch/jobs/next').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ worker: 'office-pc' }).expect(200);
+    expect(second.body.job).toBe(null);
+
+    const resultSha = 'b'.repeat(64);
+    const done = await request(api).post(`/api/conv-dispatch/jobs/${created.body.job.id}/result`).set('Authorization', `Bearer ${TOKEN}`)
+      .send({ status: 'done', result_sha256: resultSha, result_name: '48-2-도착원가.xlsx', result_summary: '48-2차 12줄 정리' })
+      .expect(200);
+    expect(done.body.job.status).toBe('done');
+    expect(done.body.job.result.sha256).toBe(resultSha);
+
+    const sent = await request(api).post(`/api/conv-dispatch/jobs/${created.body.job.id}/send`).set('Authorization', `Bearer ${TOKEN}`)
+      .send({ state: 'sent' }).expect(200);
+    expect(sent.body.job.status).toBe('sent');
+
+    const list = await request(api).get('/api/conv-dispatch/jobs?status=sent').set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    expect(list.body.jobs).toHaveLength(1);
+  });
+
+  test('못 보낸 작업은 전달됨으로 바꾸지 않는다', async () => {
+    const created = await request(api).post('/api/conv-dispatch/jobs').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ source_message_id: 'm-2', instruction: '정리해', target_room: '수입방' }).expect(201);
+    await request(api).post('/api/conv-dispatch/jobs/next').set('Authorization', `Bearer ${TOKEN}`).send({ worker: 'ops-pc' });
+    await request(api).post(`/api/conv-dispatch/jobs/${created.body.job.id}/result`).set('Authorization', `Bearer ${TOKEN}`)
+      .send({ status: 'done', result_name: 'x.xlsx' });
+    const blocked = await request(api).post(`/api/conv-dispatch/jobs/${created.body.job.id}/send`).set('Authorization', `Bearer ${TOKEN}`)
+      .send({ state: 'blocked', reason: '카톡은 평일 09:00~20:00에만 발송됩니다' }).expect(200);
+    expect(blocked.body.job.status).toBe('done');
+    expect(blocked.body.job.send_state).toBe('blocked');
+  });
+
+  test('작업 지시가 없거나 목표 방이 없으면 만들지 않는다', async () => {
+    expect((await request(api).post('/api/conv-dispatch/jobs').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ source_message_id: 'm-3', target_room: '수입방' }).expect(400)).body.error).toBe('instruction required');
+    expect((await request(api).post('/api/conv-dispatch/jobs').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ source_message_id: 'm-3', instruction: '정리', target_room: '' }).expect(400)).body.error).toBe('target_room required');
+  });
+
+  test('템플릿 — 버튼을 만들고 고치고 지운다(지운 버튼은 목록에서 빠진다)', async () => {
+    const made = await request(api).put('/api/conv-dispatch/templates').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ label: '도착원가 정리 → 수입방', instruction: '첨부 엑셀을 도착원가 표로 정리해', target_room: '수입방', auto_run: true, match_rule: { extensions: ['xlsx'] } })
+      .expect(200);
+    const id = made.body.template.id;
+    expect(id).toMatch(/^tpl_/);
+
+    const updated = await request(api).put('/api/conv-dispatch/templates').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ id, label: '도착원가 정리 → 수입방(자동)', instruction: '첨부 엑셀을 도착원가 표로 정리해', target_room: '수입방', auto_run: true })
+      .expect(200);
+    expect(updated.body.template.id).toBe(id);
+
+    const list = await request(api).get('/api/conv-dispatch/templates').set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    expect(list.body.templates).toHaveLength(1);
+
+    await request(api).delete(`/api/conv-dispatch/templates/${id}`).set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    const after = await request(api).get('/api/conv-dispatch/templates').set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    expect(after.body.templates).toHaveLength(0);
+    // 없는 템플릿을 또 지우면 404
+    expect((await request(api).delete(`/api/conv-dispatch/templates/${id}`).set('Authorization', `Bearer ${TOKEN}`)).status).toBe(404);
+  });
+
+  test('이력 — 보낸 기록을 남기고 최근 것부터 준다', async () => {
+    await request(api).post('/api/conv-dispatch/history').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ channel: 'kakao', room: '수입방', kind: 'reply', text: '확인했습니다', state: 'sent', source_ids: ['m-1'] })
+      .expect(200);
+    const list = await request(api).get('/api/conv-dispatch/history').set('Authorization', `Bearer ${TOKEN}`).expect(200);
+    expect(list.body.history[0]).toMatchObject({ room: '수입방', state: 'sent', source_ids: ['m-1'] });
+    expect(list.body.history[0].at).toBe('12-12 13:00');
+  });
+});
+
+describe('대화 전달 관제 SQL 경로', () => {
+  function fakeDb(rows = {}) {
+    const calls = [];
+    return {
+      calls,
+      query: jest.fn(async (sql, params) => {
+        calls.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
+        if (/CREATE (TABLE|INDEX)/i.test(sql)) return { rows: [] };
+        if (/FROM conv_dispatch_jobs WHERE status = 'queued'/i.test(sql)) return { rows: rows.next || [], rowCount: (rows.next || []).length };
+        if (/FROM conv_dispatch_jobs WHERE id/.test(sql)) return { rows: rows.job ? [rows.job] : [] };
+        return { rows: [], rowCount: 0 };
+      }),
+    };
+  }
+
+  test('표를 모두 만들고, 큐에서 꺼낼 때 조건부 UPDATE로 한 번만 가져간다', async () => {
+    const db = fakeDb({ next: [{ id: 'job_1', status: 'running', instruction: '정리' }] });
+    const store = createRouter.createStore(db);
+    await store.ensureTables();
+    const sqls = db.calls.map((c) => c.sql);
+    for (const table of ['conv_dispatch_state', 'conv_dispatch_trans', 'conv_dispatch_history', 'conv_dispatch_templates', 'conv_dispatch_jobs']) {
+      expect(sqls.some((s) => s.includes(`CREATE TABLE IF NOT EXISTS ${table}`))).toBe(true);
+    }
+    const job = await store.claimNextJob('ops-pc');
+    expect(job.id).toBe('job_1');
+    const claimSql = db.calls.map((c) => c.sql).find((s) => s.includes("UPDATE conv_dispatch_jobs SET status = 'running'"));
+    expect(claimSql).toContain("WHERE status = 'queued'");
+    expect(claimSql).toContain('RETURNING');
+  });
+
+  test('보낸 표시는 blocked일 때 status를 sent로 바꾸지 않는다', async () => {
+    const db = fakeDb({ job: { id: 'job_2', status: 'done', send_state: 'blocked' } });
+    const store = createRouter.createStore(db);
+    await store.markSent('job_2', { state: 'blocked', reason: '시간외' });
+    const sql = db.calls.map((c) => c.sql).find((s) => s.includes('UPDATE conv_dispatch_jobs SET status'));
+    expect(sql).toContain("CASE WHEN $2 = 'blocked' THEN 'done' ELSE 'sent' END");
+  });
+});
