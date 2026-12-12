@@ -524,6 +524,8 @@ app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
 // 1.5MB 넘는 화면이 PayloadTooLargeError 로 거절되고 3분마다 재전송만 반복됐다(실측 83초에 26건).
 // 스풀은 디스크에 바로 쓰므로(메모리 큐 아님) 이 경로만 올린다. /api/hook 2MB 사전 차단은 그대로.
 app.post('/api/vision/spool', express.json({ limit: '8mb' }));
+// [2026-12-12] 해외 메신저 사진·파일 바이트 업로드(운영 PC 수집기). 사진 한 장 8MB → base64 11MB 까지.
+app.post('/api/messenger/media', express.json({ limit: '12mb' }));
 app.use(express.json({ limit: '2mb' }));
 app.use(require('./src/hidden-users').middleware); // [2026-10-05] /my-work 목록 숨김(config/hidden-users.json)
 // 프로덕션: 압축된 JS 우선 사용
