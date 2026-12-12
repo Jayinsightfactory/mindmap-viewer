@@ -728,7 +728,7 @@ function createConvDispatchRouter({
       const body = req.body || {};
       const state = clean(body.state, 20) || 'sent';
       const reason = clean(body.reason, 200);
-      if (!['sent', 'pending', 'blocked'].includes(state)) return res.status(400).json({ error: 'bad state' });
+      if (!['sent', 'pending', 'blocked', 'awaiting_approval'].includes(state)) return res.status(400).json({ error: 'bad state' });
       // 못 보낸 경우도 남긴다 — 보낸 척하지 않고 사유를 기록한다(화면에 '안 됨'으로 뜬다).
       const job = await getStore().markSent(clean(req.params.id, 80), { state, reason });
       if (!job) return res.status(404).json({ error: 'not found' });
