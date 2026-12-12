@@ -33,7 +33,7 @@ const MAX_TEMPLATES = 40;
 const MAX_TRANS_BATCH = 200;
 const MAX_HISTORY_BATCH = 50;
 const STATE_KEYS = ['labels', 'watch', 'target_room', 'target_pinned'];
-const JOB_STATUS = ['queued', 'running', 'done', 'sent', 'failed', 'canceled'];
+const JOB_STATUS = ['queued', 'running', 'done', 'awaiting_approval', 'sent', 'failed', 'canceled'];
 const CHANNELS = ['kakao', 'whatsapp', 'wechat', 'email', 'line'];
 
 const clean = (value, max) => String(value == null ? '' : value)
@@ -65,8 +65,10 @@ function createStore(db) {
     await db.query(`CREATE TABLE IF NOT EXISTS conv_dispatch_templates (
       id TEXT PRIMARY KEY, label TEXT NOT NULL, instruction TEXT NOT NULL,
       target_channel TEXT, target_room TEXT, auto_run BOOLEAN DEFAULT FALSE,
+      send_without_approval BOOLEAN DEFAULT FALSE,
       match_rule TEXT, owner TEXT, deleted BOOLEAN DEFAULT FALSE,
       created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())`);
+    await db.query('ALTER TABLE conv_dispatch_templates ADD COLUMN IF NOT EXISTS send_without_approval BOOLEAN DEFAULT FALSE');
     await db.query(`CREATE TABLE IF NOT EXISTS conv_dispatch_jobs (
       id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', kind TEXT DEFAULT 'file',
       channel TEXT, room TEXT, source_message_id TEXT, media_sha256 TEXT, filename TEXT,
@@ -74,8 +76,13 @@ function createStore(db) {
       target_channel TEXT, target_room TEXT, auto_run BOOLEAN DEFAULT FALSE,
       result_sha256 TEXT, result_name TEXT, result_summary TEXT, result_url TEXT,
       error TEXT, worker TEXT, requested_by TEXT,
+      approval_required BOOLEAN DEFAULT FALSE, approved_at TIMESTAMPTZ, send_only BOOLEAN DEFAULT FALSE,
       requested_at TIMESTAMPTZ DEFAULT NOW(), claimed_at TIMESTAMPTZ,
       finished_at TIMESTAMPTZ, sent_at TIMESTAMPTZ, send_state TEXT, send_reason TEXT)`);
+    // 표가 이미 있던 곳(배포 뒤 스키마 보완)도 같은 모양이 되게 한다 — 지운 값은 없다.
+    await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS approval_required BOOLEAN DEFAULT FALSE');
+    await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ');
+    await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS send_only BOOLEAN DEFAULT FALSE');
     await db.query('CREATE INDEX IF NOT EXISTS idx_conv_dispatch_jobs_status ON conv_dispatch_jobs(status, requested_at)');
     await db.query('CREATE INDEX IF NOT EXISTS idx_conv_dispatch_trans_at ON conv_dispatch_trans(at)');
     ready = true;
@@ -154,14 +161,15 @@ function createStore(db) {
     async listTemplates({ includeDeleted = false } = {}) {
       await ensureTables();
       const result = await db.query(
-        `SELECT id, label, instruction, target_channel, target_room, auto_run, match_rule, owner, deleted
+        `SELECT id, label, instruction, target_channel, target_room, auto_run, send_without_approval, match_rule, owner, deleted
          FROM conv_dispatch_templates ${includeDeleted ? '' : 'WHERE deleted = FALSE'}
          ORDER BY updated_at DESC`
       );
       return ((result && result.rows) || []).map((row) => ({
         id: row.id, label: row.label, instruction: row.instruction,
         target_channel: row.target_channel, target_room: row.target_room,
-        auto_run: Boolean(row.auto_run), match_rule: parseJson(row.match_rule) || {},
+        auto_run: Boolean(row.auto_run), send_without_approval: Boolean(row.send_without_approval),
+        match_rule: parseJson(row.match_rule) || {},
         owner: row.owner, deleted: Boolean(row.deleted),
       }));
     },
@@ -169,15 +177,16 @@ function createStore(db) {
     async putTemplate(template) {
       await ensureTables();
       const result = await db.query(
-        `INSERT INTO conv_dispatch_templates(id, label, instruction, target_channel, target_room, auto_run, match_rule, owner, deleted, updated_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,FALSE,NOW())
+        `INSERT INTO conv_dispatch_templates(id, label, instruction, target_channel, target_room, auto_run, send_without_approval, match_rule, owner, deleted, updated_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,FALSE,NOW())
          ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, instruction = EXCLUDED.instruction,
            target_channel = EXCLUDED.target_channel, target_room = EXCLUDED.target_room,
-           auto_run = EXCLUDED.auto_run, match_rule = EXCLUDED.match_rule,
+           auto_run = EXCLUDED.auto_run, send_without_approval = EXCLUDED.send_without_approval,
+           match_rule = EXCLUDED.match_rule,
            owner = EXCLUDED.owner, deleted = FALSE, updated_at = NOW()
          RETURNING id`,
         [template.id, template.label, template.instruction, template.target_channel, template.target_room,
-          Boolean(template.auto_run), JSON_TEXT(template.match_rule || {}), template.owner]
+          Boolean(template.auto_run), Boolean(template.send_without_approval), JSON_TEXT(template.match_rule || {}), template.owner]
       );
       return Boolean(result && result.rowCount);
     },
@@ -195,11 +204,11 @@ function createStore(db) {
       await ensureTables();
       await db.query(
         `INSERT INTO conv_dispatch_jobs(id, status, kind, channel, room, source_message_id, media_sha256, filename,
-           instruction, template_id, target_channel, target_room, auto_run, requested_by)
-         VALUES($1,'queued',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+           instruction, template_id, target_channel, target_room, auto_run, requested_by, approval_required)
+         VALUES($1,'queued',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [job.id, job.kind || 'file', job.channel, job.room, job.source_message_id, job.media_sha256, job.filename,
           job.instruction, job.template_id, job.target_channel, job.target_room,
-          Boolean(job.auto_run), job.requested_by]
+          Boolean(job.auto_run), job.requested_by, Boolean(job.approval_required)]
       );
       return this.getJob(job.id);
     },
@@ -268,12 +277,31 @@ function createStore(db) {
     async markSent(id, { state, reason }) {
       await ensureTables();
       // 보내지 못했으면 'sent'로 바꾸지 않는다(화면의 '전달됨' 스탬프가 거짓이 되면 안 된다).
+      // 승인 대기(awaiting_approval)도 '보냄'이 아니다 — 사람이 승인해야 실제로 올라간다.
       const result = await db.query(
-        `UPDATE conv_dispatch_jobs SET status = CASE WHEN $2 = 'blocked' THEN 'done' ELSE 'sent' END,
-           sent_at = CASE WHEN $2 = 'blocked' THEN sent_at ELSE NOW() END,
+        `UPDATE conv_dispatch_jobs SET status = CASE WHEN $2 = 'blocked' THEN 'done'
+             WHEN $2 = 'awaiting_approval' THEN 'awaiting_approval' ELSE 'sent' END,
+           sent_at = CASE WHEN $2 IN ('blocked', 'awaiting_approval') THEN sent_at ELSE NOW() END,
            send_state = $2, send_reason = $3
          WHERE id = $1 RETURNING *`,
         [id, state, reason]
+      );
+      const row = result && result.rows && result.rows[0];
+      return row ? mapJob(row) : null;
+    },
+
+    // 승인 대기 작업을 사람이 승인(→ 다시 큐에 넣어 올리기만 하는 작업으로) / 거절(→ 취소).
+    // 승인해도 AI를 다시 돌리지 않는다(send_only=true) — 이미 만든 결과 파일을 그대로 올린다.
+    async approveJob(id, { approve = true } = {}) {
+      await ensureTables();
+      const result = await db.query(
+        `UPDATE conv_dispatch_jobs SET status = CASE WHEN $2 THEN 'queued' ELSE 'canceled' END,
+           send_only = CASE WHEN $2 THEN TRUE ELSE send_only END,
+           approved_at = CASE WHEN $2 THEN NOW() ELSE approved_at END,
+           send_state = CASE WHEN $2 THEN NULL ELSE 'blocked' END,
+           send_reason = CASE WHEN $2 THEN NULL ELSE '승인하지 않음' END
+         WHERE id = $1 AND status = 'awaiting_approval' RETURNING *`,
+        [id, approve !== false]
       );
       const row = result && result.rows && result.rows[0];
       return row ? mapJob(row) : null;
@@ -296,6 +324,9 @@ function mapJob(row) {
     target_channel: row.target_channel,
     target_room: row.target_room,
     auto_run: Boolean(row.auto_run),
+    approval_required: Boolean(row.approval_required),
+    approved_at: row.approved_at || null,
+    send_only: Boolean(row.send_only),
     result: row.result_sha256 || row.result_name || row.result_url
       ? { sha256: row.result_sha256, name: row.result_name, summary: row.result_summary, url: row.result_url }
       : null,
@@ -575,6 +606,7 @@ function createConvDispatchRouter({
         target_channel: CHANNELS.includes(String(body.target_channel)) ? String(body.target_channel) : 'kakao',
         target_room: clean(body.target_room, 200),
         auto_run: body.auto_run === true,
+        send_without_approval: body.send_without_approval === true,
         match_rule: matchRule,
         owner: clean(body.owner, 80),
       };
@@ -621,6 +653,10 @@ function createConvDispatchRouter({
         target_channel: CHANNELS.includes(String(body.target_channel)) ? String(body.target_channel) : 'kakao',
         target_room: targetRoom,
         auto_run: body.auto_run === true,
+        // '승인 후 업로드' — 요청이 명시하면 그대로, 아니면 자동 실행(auto_run)만 승인을 거친다.
+        approval_required: body.approval_required === undefined
+          ? body.auto_run === true
+          : body.approval_required === true,
         requested_by: clean(body.requested_by, 80),
       };
       const created = await getStore().createJob(job);
@@ -697,6 +733,18 @@ function createConvDispatchRouter({
       const job = await getStore().markSent(clean(req.params.id, 80), { state, reason });
       if (!job) return res.status(404).json({ error: 'not found' });
       res.json({ ok: true, job });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // 사람이 승인 대기 작업을 승인/거절한다(화면의 「승인 후 업로드」 버튼).
+  router.post('/jobs/:id/approve', guard, async (req, res) => {
+    try {
+      const approve = (req.body || {}).approve !== false;
+      const job = await getStore().approveJob(clean(req.params.id, 80), { approve });
+      if (!job) return res.status(409).json({ error: 'not awaiting approval' });
+      res.json({ ok: true, job, approved: approve });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

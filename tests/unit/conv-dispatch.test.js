@@ -87,9 +87,24 @@ function memoryStore() {
     async markSent(id, { state: sendState, reason }) {
       const job = jobs.get(id);
       if (!job) return null;
-      job.status = sendState === 'blocked' ? 'done' : 'sent';
+      job.status = sendState === 'blocked' ? 'done' : sendState === 'awaiting_approval' ? 'awaiting_approval' : 'sent';
       job.send_state = sendState;
       job.send_reason = reason;
+      return { ...job };
+    },
+    async approveJob(id, { approve = true } = {}) {
+      const job = jobs.get(id);
+      if (!job || job.status !== 'awaiting_approval') return null;
+      if (approve === false) {
+        job.status = 'canceled';
+        job.send_state = 'blocked';
+        job.send_reason = '승인하지 않음';
+      } else {
+        job.status = 'queued';
+        job.send_only = true;
+        job.approved_at = new Date().toISOString();
+        job.send_state = null;
+      }
       return { ...job };
     },
   };
@@ -234,6 +249,73 @@ describe('대화 전달 관제 공용 상태', () => {
     expect(created.body.job.kind).toBe('send');
   });
 
+  test('승인 후 업로드 — 자동 실행 결과는 승인 대기로 멈추고, 승인해야 올라간다', async () => {
+    const created = await call(server, {
+      method: 'POST', path: '/api/conv-dispatch/jobs',
+      body: {
+        channel: 'wechat', room: 'Cloud 대행 云研一韩国发货', source_message_id: 'm-9',
+        media_sha256: 'c'.repeat(64), filename: '50-2.xlsx', instruction: '도착원가로 정리해',
+        target_channel: 'kakao', target_room: '수입방', auto_run: true,
+      },
+    });
+    expect(created.body.job.approval_required).toBe(true);
+
+    const claimed = await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } });
+    expect(claimed.body.job.id).toBe(created.body.job.id);
+    await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`,
+      body: { status: 'done', result_sha256: 'd'.repeat(64), result_name: '50-2-도착원가.xlsx' },
+    });
+    const waiting = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/send`,
+      body: { state: 'awaiting_approval', reason: '승인 후 업로드' },
+    });
+    expect(waiting.body.job.status).toBe('awaiting_approval');
+    expect(waiting.body.job.send_state).toBe('awaiting_approval');
+    expect(waiting.body.job.sent_at).toBeUndefined();
+
+    // 승인 전에는 워커가 다시 가져가지 않는다.
+    expect((await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } })).body.job).toBe(null);
+
+    const approved = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/approve`, body: { approve: true },
+    });
+    expect(approved.body.job.status).toBe('queued');
+    expect(approved.body.job.send_only).toBe(true);
+
+    // 승인 뒤에는 '올리기만 하는' 작업으로 한 번 더 가져간다(AI를 다시 돌리지 않는다).
+    const again = await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } });
+    expect(again.body.job.id).toBe(created.body.job.id);
+    expect(again.body.job.send_only).toBe(true);
+    const sent = await call(server, { method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/send`, body: { state: 'sent' } });
+    expect(sent.body.job.status).toBe('sent');
+  });
+
+  test('승인 대기 작업을 거절하면 취소되고, 승인 대기가 아니면 승인 주소는 409', async () => {
+    const created = await call(server, {
+      method: 'POST', path: '/api/conv-dispatch/jobs',
+      body: { source_message_id: 'm-10', instruction: '정리해', target_room: '수입방', auto_run: true },
+    });
+    const bad = await call(server, { method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/approve`, body: { approve: true } });
+    expect(bad.status).toBe(409);
+    await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } });
+    await call(server, { method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`, body: { status: 'done', result_name: 'x.xlsx' } });
+    await call(server, { method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/send`, body: { state: 'awaiting_approval' } });
+    const rejected = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/approve`, body: { approve: false },
+    });
+    expect(rejected.body.job.status).toBe('canceled');
+    expect((await call(server, { path: '/api/conv-dispatch/jobs?status=canceled' })).body.jobs).toHaveLength(1);
+  });
+
+  test('사람이 직접 누른 작업은 바로 올라간다(승인 대기 없음)', async () => {
+    const created = await call(server, {
+      method: 'POST', path: '/api/conv-dispatch/jobs',
+      body: { source_message_id: 'm-11', instruction: '정리해', target_room: '수입방' },
+    });
+    expect(created.body.job.approval_required).toBe(false);
+  });
+
   test('못 보낸 작업은 전달됨으로 바꾸지 않는다', async () => {
     const created = await call(server, {
       method: 'POST', path: '/api/conv-dispatch/jobs',
@@ -325,6 +407,19 @@ describe('대화 전달 관제 SQL 경로', () => {
     const store = createRouter.createStore(db);
     await store.markSent('job_2', { state: 'blocked', reason: '시간외' });
     const sql = db.calls.map((c) => c.sql).find((s) => s.includes('UPDATE conv_dispatch_jobs SET status'));
-    expect(sql).toContain("CASE WHEN $2 = 'blocked' THEN 'done' ELSE 'sent' END");
+    expect(sql).toContain("WHEN $2 = 'blocked' THEN 'done'");
+    expect(sql).toContain("ELSE 'sent'");
+  });
+
+  test('승인 대기 표시도 sent로 바꾸지 않고, 승인은 큐로 되돌린다', async () => {
+    const db = fakeDb({ job: { id: 'job_3', status: 'awaiting_approval' } });
+    const store = createRouter.createStore(db);
+    await store.markSent('job_3', { state: 'awaiting_approval', reason: '승인 후 업로드' });
+    const sentSql = db.calls.map((c) => c.sql).find((s) => s.includes('UPDATE conv_dispatch_jobs SET status'));
+    expect(sentSql).toContain("WHEN $2 = 'awaiting_approval' THEN 'awaiting_approval'");
+    await store.approveJob('job_3', { approve: true });
+    const approveSql = db.calls.map((c) => c.sql).find((s) => s.includes('send_only = CASE'));
+    expect(approveSql).toContain("status = 'awaiting_approval'");
+    expect(approveSql).toContain('approved_at = CASE');
   });
 });
