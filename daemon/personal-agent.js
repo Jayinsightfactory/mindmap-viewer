@@ -814,11 +814,27 @@ function _emitHeartbeat() {
   }
 }
 
+// ── [2026-12-11] 살아 있음 신호 파일 (~/.orbit/worker-alive.json) ─────────────────
+// 직원 권한 반복기·감시기는 SYSTEM(세션 0) 사본의 명령줄을 못 본다 → 이 파일(pid, ts)과 Get-Process 로 판정한다.
+let _workerAlive = null;
+function _writeAliveFile() {
+  try {
+    if (!_workerAlive) _workerAlive = require(path.join(ROOT, 'src', 'worker-alive'));
+    _workerAlive.writeAliveFile(path.join(PID_DIR, 'worker-alive.json'), {
+      pid: process.pid,
+      sessionId: _runContext ? _runContext.sessionId : null,
+      startedAt: _daemonStartedAt,
+    });
+  } catch {}
+}
+
 // ── 메인 ─────────────────────────────────────────────────────────────────────
 async function main() {
   // 시작 로그 최소화 — 내부 상태 노출 방지
   console.log(`[orbit] 시작 (${new Date().toISOString()})`);
   writePid();
+  _writeAliveFile();
+  setInterval(_writeAliveFile, 20 * 1000);
 
   // ── 급사 진단 업로드: 위험 모듈(uiohook/캡처) 로드 전에, 직전 런의 crash-moment/boot-stage/stderr
   //   꼬리를 서버로 올리고(성공 시 crash-moment.log 비움) 계속 진행. 네트워크/서버 실패해도 데몬엔 무영향.

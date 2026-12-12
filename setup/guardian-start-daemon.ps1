@@ -99,6 +99,107 @@ function Report-Crashloop([string]$detail) {
   } catch {}
 }
 
+# >>> orbit-worker-alive (start-daemon / watchdog / install.ps1 share this block byte-for-byte; tests/unit/morning-race-guard.test.js) .
+# [2026-12-11] 수집 프로그램이 살아 있나 판정 공용 함수 .
+#   직원 권한에서는 SYSTEM(세션 0) node 의 CommandLine 이 비어 보여 personal-agent 이름 검사로는 못 찾는다 .
+#   그래서 워커가 20초마다 쓰는 ~/.orbit/worker-alive.json(pid, ts) 과 Get-Process(세션 번호는 권한과 무관하게 보임)로 한 번 더 본다 .
+#   CommandLine 이 보이면 그대로 쓰고, 안 보이면 신호 파일이 90초 안이고 그 PID 가 node 로 살아 있을 때만 살아 있음 .
+function Get-OrbitWorkerVerdict {
+  param(
+    [int[]]$CmdlineSessions = @(),
+    [int]$HbPid = 0,
+    [double]$HbAgeSec = -1,
+    [int]$HbPidSession = -1,
+    [int]$MySession = -1,
+    [int]$FreshSec = 90
+  )
+  $cs = @($CmdlineSessions)
+  if ($cs.Count -gt 0) {
+    $s = [int]$cs[0]
+    if ($MySession -ge 0 -and ($cs -contains $MySession)) { $s = $MySession }
+    return [pscustomobject]@{ Alive = $true; Source = 'cmdline'; Session = $s; OtherSession = [bool]($MySession -ge 0 -and $s -ne $MySession) }
+  }
+  if ($HbPid -gt 0 -and $HbAgeSec -ge -60 -and $HbAgeSec -le $FreshSec -and $HbPidSession -ge 0) {
+    return [pscustomobject]@{ Alive = $true; Source = 'heartbeat'; Session = $HbPidSession; OtherSession = [bool]($MySession -ge 0 -and $HbPidSession -ne $MySession) }
+  }
+  return [pscustomobject]@{ Alive = $false; Source = 'none'; Session = -1; OtherSession = $false }
+}
+
+function Get-OrbitWorkerState {
+  param([string]$OrbitDir = "$env:USERPROFILE\.orbit", [string]$CmdlinePattern = '*personal-agent*')
+  $cmdSessions = @()
+  try {
+    $cmdSessions = @(Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -like $CmdlinePattern } | ForEach-Object { [int]$_.SessionId })
+  } catch {}
+  $hbPid = 0; $hbAge = -1; $hbSess = -1
+  $hbFile = Join-Path $OrbitDir 'worker-alive.json'
+  for ($try = 0; $try -lt 2; $try++) {
+    try {
+      if (-not (Test-Path $hbFile)) { break }
+      $hb = Get-Content $hbFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      $hbPid = [int]$hb.pid
+      $hbAge = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$hb.ts) / 1000.0
+      $p = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+      if ($p -and $p.ProcessName -eq 'node') { $hbSess = [int]$p.SessionId }
+      break
+    } catch { Start-Sleep -Milliseconds 500 }
+  }
+  $my = -1
+  try { $my = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {}
+  $v = Get-OrbitWorkerVerdict -CmdlineSessions $cmdSessions -HbPid $hbPid -HbAgeSec $hbAge -HbPidSession $hbSess -MySession $my
+  $v | Add-Member -NotePropertyName Pid -NotePropertyValue $hbPid -Force
+  $v | Add-Member -NotePropertyName MySession -NotePropertyValue $my -Force
+  return $v
+}
+# <<< orbit-worker-alive
+
+# >>> start-daemon-exit-class (pure; tests/unit/morning-race-guard.test.js) .
+# [2026-12-11] 워커 종료 분류. 'launch-fail' 은 node 가 아예 못 뜬 경우(로그 파일 잠금 등)라 급사로 세지 않는다 .
+#   예전에는 잠금 실패가 'ran 0s, code=' 로 찍혀 급사 5번 = 서킷브레이커(10분) -> 새 배포 1시간 안이면 롤백·.code-pin 고정까지 갔다 .
+function Get-WorkerExitClass {
+  param([string]$LaunchError = '', $ExitCode = $null, [int]$RanSec = 0, [int]$FastExitSec = 15)
+  if ($LaunchError) { return 'launch-fail' }
+  if (($null -eq $ExitCode) -and ($RanSec -le 1)) { return 'launch-fail' }
+  if ($RanSec -lt $FastExitSec) { return 'fast' }
+  return 'normal'
+}
+# <<< start-daemon-exit-class
+
+# [2026-12-11] 워커 출력 로그 고르기. 공용 worker-stderr.log 를 다른 세션 반복기가 쥐고 있으면(12-11 아침, 세션 0 사본) .
+#   Out-File 이 '다른 프로세스에서 사용 중' 으로 실패하고 node 가 실행되지 않았다 -> 잠겨 있으면 PID 별 파일로 바꾸고 이유를 돌려준다 .
+function Resolve-WorkerStderrLog([string]$Primary) {
+  try {
+    $fs = [System.IO.File]::Open($Primary, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    $fs.Close()
+    return [pscustomobject]@{ Path = $Primary; Note = '' }
+  } catch {
+    $alt = [System.IO.Path]::ChangeExtension($Primary, $null).TrimEnd('.') + "-p$PID.log"
+    return [pscustomobject]@{ Path = $alt; Note = "$($_.Exception.Message)".Trim() }
+  }
+}
+
+function Report-StartDaemonStatus([string]$status, [string]$detail) {
+  try {
+    $server = $env:ORBIT_SERVER_URL
+    if (-not $server) { return }
+    $tok = $env:ORBIT_TOKEN
+    $hdrs = @{ 'X-Device-Id' = [Uri]::EscapeDataString($env:COMPUTERNAME) }
+    if ($tok) { $hdrs['Authorization'] = "Bearer $tok" }
+    $evt = @{
+      id = "sd-$env:COMPUTERNAME-$([DateTimeOffset]::Now.ToUnixTimeMilliseconds())"
+      type = 'daemon.update'; source = 'start-daemon'; sessionId = "daemon-$env:COMPUTERNAME"
+      timestamp = (Get-Date).ToString('o')
+      data = @{ hostname = $env:COMPUTERNAME; status = $status; detail = "$detail".Substring(0, [Math]::Min(500, "$detail".Length)) }
+    }
+    $body = @{ events = @($evt) } | ConvertTo-Json -Depth 5 -Compress
+    Invoke-RestMethod -Uri "$server/api/hook" -Method POST -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -Headers $hdrs -TimeoutSec 6 | Out-Null
+  } catch {}
+}
+
+$otherReported = $false
+try { Get-ChildItem "$env:USERPROFILE\.orbit" -Filter 'worker-stderr-p*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}
+
 while ($true) {
   $startAt = Get-Date
   $ts = $startAt.ToString('yyyy-MM-dd HH:mm:ss')
@@ -110,21 +211,51 @@ while ($true) {
     try { Move-Item $stderrLog "$stderrLog.bak" -Force -ErrorAction SilentlyContinue } catch {}
   }
 
-  $alive = Get-WmiObject Win32_Process -Filter "Name='node.exe'" | Where-Object {
-    $_.CommandLine -like '*personal-agent*'
-  }
-  if ($alive) {
+  # [2026-12-11] 공용 판정: 명령줄이 안 보이는 다른 세션(SYSTEM 세션 0) 사본도 신호 파일로 본다 .
+  $wv = Get-OrbitWorkerState
+  if ($wv.Alive) {
+    if ($wv.OtherSession) {
+      # 다른 세션 사본이 살아 있으면 띄우지 않는다(띄우면 로그 잠금 0초 실패 반복). 교체는 SYSTEM 감시기가 한다 .
+      if (-not $otherReported) {
+        $od = "other-session worker alive (session $($wv.Session), pid $($wv.Pid), via $($wv.Source)); this loop session $($wv.MySession) waits, guardian replaces"
+        "[$ts] $od" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
+        Report-StartDaemonStatus 'start-daemon-other-session' $od
+        $otherReported = $true
+      }
+      Start-Sleep -Seconds 30
+      continue
+    }
+    $otherReported = $false
     Start-Sleep -Seconds 10
     continue
+  }
+  if ($otherReported) {
+    "[$ts] other-session worker gone - starting in this session" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
+    $otherReported = $false
   }
 
   "[$ts] worker start" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
   # 워커 stdout+stderr → worker-stderr.log (daemon.log 는 start/exit/breaker 북마크만 유지)
-  & $nodeExe "$repoDir\daemon\personal-agent.js" 2>&1 |
-    Out-File -Append -Encoding utf8 -FilePath $stderrLog
+  $logPick = Resolve-WorkerStderrLog $stderrLog
+  if ($logPick.Note) { "[$ts] worker-stderr.log locked -> $([System.IO.Path]::GetFileName($logPick.Path)): $($logPick.Note)" | Out-File -Append -Encoding utf8 -FilePath $dlogPath }
+  $launchErr = ''
+  $global:LASTEXITCODE = $null
+  try {
+    & $nodeExe "$repoDir\daemon\personal-agent.js" 2>&1 |
+      Out-File -Append -Encoding utf8 -FilePath $logPick.Path -ErrorAction Stop
+  } catch { $launchErr = "$($_.Exception.Message)".Trim() }
   $exitCode = $LASTEXITCODE
   $ranSec = [int]((Get-Date) - $startAt).TotalSeconds
   "[$ts] worker exit (ran ${ranSec}s, code=$exitCode)" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
+  $exitClass = Get-WorkerExitClass -LaunchError $launchErr -ExitCode $exitCode -RanSec $ranSec -FastExitSec $FAST_EXIT_SEC
+  if ($exitClass -eq 'launch-fail') {
+    # node 가 못 떴다: 오류 문구를 그대로 남기고(예전엔 SilentlyContinue 로 버려짐) 급사·서킷브레이커·롤백 집계에서 뺀다 .
+    $why = $launchErr; if (-not $why) { $why = 'no exit code (node did not run)' }
+    "[$ts] worker launch-fail: $why" | Out-File -Append -Encoding utf8 -FilePath $dlogPath
+    try { "[cause] code=launch-fail $($why -replace '[\r\n]+', ' ')" | Out-File -Append -Encoding utf8 -FilePath $crashMoment } catch {}
+    Start-Sleep -Seconds 10
+    continue
+  }
 
   # ── 급사 순간 보존: 종료코드/수명/마지막 단계 → crash-moment.log ───────────────
   # JS crash-reporter 가 못 잡는 네이티브 종료(프로세스 소멸)도 종료코드로 식별된다:

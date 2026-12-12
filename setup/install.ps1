@@ -626,14 +626,17 @@ try {
   # 사용자 로그인 시 자동 시작되어 push-exec 명령 수신 가능 (자가복구 시스템 보호)
   # [2026-06-18] 1800초(30분)→120초(2분): 워커死 복구·원격명령 적용을 2분내로(김빛나 사고)
   $wdLoopPath = "$OrbitDir\watchdog-loop.ps1"
-  $wdLoopBody = @"
+  # [2026-12-11] 템플릿 setup/guardian-watchdog-loop.ps1(워커가 코드 동기화 뒤 같은 내용으로 다시 씀). 없으면 예전 본문 .
+  if (-not (Write-GuardianScript 'guardian-watchdog-loop.ps1' $wdLoopPath @{})) {
+    $wdLoopBody = @"
 `$ErrorActionPreference = 'SilentlyContinue'
 while (`$true) {
   try { & "$wdPath" } catch {}
   Start-Sleep -Seconds 120
 }
 "@
-  [System.IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, [System.Text.UTF8Encoding]::new($true))
+    [System.IO.File]::WriteAllText($wdLoopPath, $wdLoopBody, [System.Text.UTF8Encoding]::new($true))
+  }
   if ($launcherExe -and $launcherExe -notlike "VBS:*") {
     $wdRunCmd = "`"$launcherExe`" `"$wdLoopPath`""
   } elseif ($launcherExe -like "VBS:*") {
@@ -730,21 +733,94 @@ if (Test-Path $nssmPath) {
 # Step 8: Start daemon + verify alive for 10 seconds
 # ==============================================================================
 Write-Host "  [8/9] 프로그램 시작..." -ForegroundColor Cyan
-# 런처 우선순위 동일하게 적용
-if ($launcherExe -and $launcherExe -notlike "VBS:*") {
-  Start-Process $launcherExe -ArgumentList "`"$ps1Path`"" -WindowStyle Hidden
-} elseif ($launcherExe -like "VBS:*") {
-  Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$($launcherExe.Substring(4))`" `"$ps1Path`"" -WindowStyle Hidden
+# [2026-12-11] 설치가 세션 0(SYSTEM 감시기의 자가 재설치 등)에서 돌면 여기서 띄운 반복기·워커는 세션 0 이 된다 .
+#   키보드·화면을 못 보는 사본만 생기므로 띄우지 않고, 로그온 작업(OrbitDaemon)·사용자 세션 감시기에 맡긴다 .
+$installSession = -1
+try { $installSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {}
+if ($installSession -eq 0) {
+  Write-Host "    세션 0 설치 - 수집 프로그램은 로그온 작업으로 사용자 세션에서 시작" -ForegroundColor Yellow
 } else {
-  Start-Process $psExe -ArgumentList "-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File","`"$ps1Path`"" -WindowStyle Hidden
+  # 런처 우선순위 동일하게 적용 (반복기 start-daemon.ps1 을 띄운다)
+  if ($launcherExe -and $launcherExe -notlike "VBS:*") {
+    Start-Process $launcherExe -ArgumentList "`"$ps1Path`"" -WindowStyle Hidden
+  } elseif ($launcherExe -like "VBS:*") {
+    Start-Process "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$($launcherExe.Substring(4))`" `"$ps1Path`"" -WindowStyle Hidden
+  } else {
+    Start-Process $psExe -ArgumentList "-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File","`"$ps1Path`"" -WindowStyle Hidden
+  }
 }
 Start-Sleep 8
 
-# WMI로 데몬 생존 확인 (PID 파일 대신 커맨드라인 매칭)
+# >>> orbit-worker-alive (start-daemon / watchdog / install.ps1 share this block byte-for-byte; tests/unit/morning-race-guard.test.js) .
+# [2026-12-11] 수집 프로그램이 살아 있나 판정 공용 함수 .
+#   직원 권한에서는 SYSTEM(세션 0) node 의 CommandLine 이 비어 보여 personal-agent 이름 검사로는 못 찾는다 .
+#   그래서 워커가 20초마다 쓰는 ~/.orbit/worker-alive.json(pid, ts) 과 Get-Process(세션 번호는 권한과 무관하게 보임)로 한 번 더 본다 .
+#   CommandLine 이 보이면 그대로 쓰고, 안 보이면 신호 파일이 90초 안이고 그 PID 가 node 로 살아 있을 때만 살아 있음 .
+function Get-OrbitWorkerVerdict {
+  param(
+    [int[]]$CmdlineSessions = @(),
+    [int]$HbPid = 0,
+    [double]$HbAgeSec = -1,
+    [int]$HbPidSession = -1,
+    [int]$MySession = -1,
+    [int]$FreshSec = 90
+  )
+  $cs = @($CmdlineSessions)
+  if ($cs.Count -gt 0) {
+    $s = [int]$cs[0]
+    if ($MySession -ge 0 -and ($cs -contains $MySession)) { $s = $MySession }
+    return [pscustomobject]@{ Alive = $true; Source = 'cmdline'; Session = $s; OtherSession = [bool]($MySession -ge 0 -and $s -ne $MySession) }
+  }
+  if ($HbPid -gt 0 -and $HbAgeSec -ge -60 -and $HbAgeSec -le $FreshSec -and $HbPidSession -ge 0) {
+    return [pscustomobject]@{ Alive = $true; Source = 'heartbeat'; Session = $HbPidSession; OtherSession = [bool]($MySession -ge 0 -and $HbPidSession -ne $MySession) }
+  }
+  return [pscustomobject]@{ Alive = $false; Source = 'none'; Session = -1; OtherSession = $false }
+}
+
+function Get-OrbitWorkerState {
+  param([string]$OrbitDir = "$env:USERPROFILE\.orbit", [string]$CmdlinePattern = '*personal-agent*')
+  $cmdSessions = @()
+  try {
+    $cmdSessions = @(Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -like $CmdlinePattern } | ForEach-Object { [int]$_.SessionId })
+  } catch {}
+  $hbPid = 0; $hbAge = -1; $hbSess = -1
+  $hbFile = Join-Path $OrbitDir 'worker-alive.json'
+  for ($try = 0; $try -lt 2; $try++) {
+    try {
+      if (-not (Test-Path $hbFile)) { break }
+      $hb = Get-Content $hbFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      $hbPid = [int]$hb.pid
+      $hbAge = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$hb.ts) / 1000.0
+      $p = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+      if ($p -and $p.ProcessName -eq 'node') { $hbSess = [int]$p.SessionId }
+      break
+    } catch { Start-Sleep -Milliseconds 500 }
+  }
+  $my = -1
+  try { $my = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {}
+  $v = Get-OrbitWorkerVerdict -CmdlineSessions $cmdSessions -HbPid $hbPid -HbAgeSec $hbAge -HbPidSession $hbSess -MySession $my
+  $v | Add-Member -NotePropertyName Pid -NotePropertyValue $hbPid -Force
+  $v | Add-Member -NotePropertyName MySession -NotePropertyValue $my -Force
+  return $v
+}
+# <<< orbit-worker-alive
+
+# [2026-12-11] 살아 있나 = 공용 판정(다른 세션 사본은 신호 파일로 본다). 예전 명령줄 검사는 SYSTEM 사본을 못 봐서 .
+#   이미 떠 있는 세션 0 사본을 없는 것으로 보고 워커를 또 띄웠다(12-11 09:32, 두 사본 동시 가동) .
 function Test-DaemonAlive {
   try {
-    $p = Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*personal-agent*' }
-    return [bool]$p
+    $v = Get-OrbitWorkerState -OrbitDir $OrbitDir
+    if ($v.Alive -and $v.OtherSession) { Write-Host "    다른 세션 사본이 살아 있음(세션 $($v.Session)) - 감시기가 사용자 세션 사본으로 교체" -ForegroundColor Yellow }
+    return [bool]$v.Alive
+  } catch { return $false }
+}
+# 이 세션에 반복기(start-daemon.ps1)가 떠 있나 — 있으면 워커는 반복기가 띄운다 .
+function Test-StartDaemonLoopInMySession {
+  try {
+    return [bool](@(Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
+      $_.CommandLine -like '*start-daemon.ps1*' -and $_.SessionId -eq $installSession
+    }).Count)
   } catch { return $false }
 }
 
@@ -765,18 +841,28 @@ for ($retry = 1; $retry -le 3; $retry++) {
     Start-Sleep 5
   }
 }
-if (-not $daemonOk) {
-  Write-Host "    직접 시작 시도..." -ForegroundColor Yellow
-  $nodeCmd = (Get-Command node -ErrorAction SilentlyContinue).Source
-  if ($nodeCmd) {
-    Start-Process $nodeCmd -ArgumentList "`"$DIR\daemon\personal-agent.js`"" -WindowStyle Hidden -WorkingDirectory $DIR
-    Start-Sleep 8
-    if (Test-DaemonAlive) {
-      $daemonOk = $true
-      Write-Host "    Running via direct start" -ForegroundColor Green
+if ((-not $daemonOk) -and ($installSession -ne 0)) {
+  # [2026-12-11] 직접 띄운 워커에는 다시 띄워 줄 반복기가 없다(그 워커가 끝나면 세션 0 반복기가 자리를 차지 - 12-01 -> 12-02 경로 추정) .
+  #   먼저 반복기(로그온 작업 OrbitDaemon)로 띄우고, 이 세션에 반복기 자체가 없을 때(구문 오류 등)만 예전 최후 수단(직접 시작)을 쓴다 .
+  Write-Host "    로그온 작업(OrbitDaemon)으로 시작 시도..." -ForegroundColor Yellow
+  schtasks /run /tn OrbitDaemon 2>$null | Out-Null
+  Start-Sleep 12
+  if (Test-DaemonAlive) {
+    $daemonOk = $true
+    Write-Host "    Running via OrbitDaemon task" -ForegroundColor Green
+  } elseif (-not (Test-StartDaemonLoopInMySession)) {
+    Write-Host "    반복기 없음 - 직접 시작(최후 수단)..." -ForegroundColor Yellow
+    $nodeCmd = (Get-Command node -ErrorAction SilentlyContinue).Source
+    if ($nodeCmd) {
+      Start-Process $nodeCmd -ArgumentList "`"$DIR\daemon\personal-agent.js`"" -WindowStyle Hidden -WorkingDirectory $DIR
+      Start-Sleep 8
+      if (Test-DaemonAlive) {
+        $daemonOk = $true
+        Write-Host "    Running via direct start (no start-daemon loop)" -ForegroundColor Green
+      }
     }
   }
-  if (-not $daemonOk) { Write-Host "    FAIL - watchdog will retry in 5min" -ForegroundColor Red }
+  if (-not $daemonOk) { Write-Host "    FAIL - watchdog will retry in 2min" -ForegroundColor Red }
 }
 
 # ==============================================================================

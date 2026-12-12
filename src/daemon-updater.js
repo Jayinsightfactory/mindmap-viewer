@@ -256,6 +256,39 @@ function _renderGuardianScript(templateName, vars = {}) {
   return _ps1BomBytes(text);
 }
 
+// -- [2026-12-11] 감시기·반복기·감시 루프 파일을 템플릿과 맞춘다(내용이 다를 때만, BOM).
+//   예전에는 _postUpdate(update_success 경로)에서만 다시 써서, gitpull·서버 번들·OrbitCodeSync 로 코드만 바뀐 PC 는
+//   새 감시기가 깔리지 않았다(12-11 아침 DESKTOP-L0C2IOT: 코드 874523a4 인데 ~/.orbit/watchdog.ps1 은 #189 이전 내용).
+//   모든 코드 동기화 경로는 끝에 워커를 다시 띄우므로 워커 시작 때 이 함수를 부르면 경로와 무관하게 맞춰진다.
+//   이미 있는 파일만 고친다(설치 안 된 개발 PC 에 새로 만들지 않음). 돌고 있는 루프는 건드리지 않는다.
+const GUARDIAN_SCRIPT_TARGETS = [
+  { template: 'guardian-watchdog.ps1', file: 'watchdog.ps1' },
+  { template: 'guardian-start-daemon.ps1', file: 'start-daemon.ps1' },
+  { template: 'guardian-watchdog-loop.ps1', file: 'watchdog-loop.ps1' },
+];
+function _guardianScriptVars() {
+  return { __ORBIT_REMOTE__: _serverUrl || CANONICAL_SERVER_URL, __ORBIT_DIR__: ROOT, __NODE_EXE__: process.execPath };
+}
+function _syncGuardianScripts(orbitDir = path.join(os.homedir(), '.orbit'), { onlyExisting = true } = {}) {
+  const changed = [];
+  for (const t of GUARDIAN_SCRIPT_TARGETS) {
+    try {
+      if (!fs.existsSync(path.join(ROOT, 'setup', t.template))) continue;
+      const dest = path.join(orbitDir, t.file);
+      if (onlyExisting && !fs.existsSync(dest)) continue;
+      const want = _renderGuardianScript(t.template, _guardianScriptVars()); // BOM 포함 바이트
+      let have = null;
+      try { have = fs.readFileSync(dest); } catch {}
+      if (have && Buffer.compare(have, want) === 0) continue;
+      fs.writeFileSync(dest, want); // want = _ps1BomBytes 결과(UTF-8 BOM)
+      changed.push(t.file);
+    } catch (e) {
+      console.warn(`[daemon-updater] ${t.file} sync failed:`, e.message);
+    }
+  }
+  return changed;
+}
+
 // -- Regenerate bat/ps1 files
 function _regenerateBatFile() {
   if (process.platform !== 'win32') return;
@@ -889,27 +922,12 @@ function _postUpdate(step, { pkgChanged } = {}) {
       reportStatus('launcher_migrate', 'migrated=' + mig.migrated.join(',') + ' failed=' + mig.failed.join(','));
     }
   } catch (e) { console.warn('[daemon-updater] launcher 마이그레이션 실패(계속):', e.message); }
-  // watchdog.ps1 자동 업데이트 — 다음 watchdog 실행 시 적용
+  // watchdog.ps1 · start-daemon.ps1(2026-10-21) · watchdog-loop.ps1(2026-12-11) 템플릿 재생성 — 다음 실행·루프 재시작 때 적용.
+  //   _postUpdate 는 예전처럼 파일이 없어도 만든다(onlyExisting=false). 워커 시작 때는 있는 파일만 맞춘다(start()).
   try {
-    const watchdogSrc = path.join(ROOT, 'setup', 'guardian-watchdog.ps1');
-    if (fs.existsSync(watchdogSrc)) {
-      const wdBytes = _renderGuardianScript('guardian-watchdog.ps1', { __ORBIT_REMOTE__: _serverUrl || CANONICAL_SERVER_URL });
-      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'watchdog.ps1'), wdBytes); // UTF-8 BOM
-      console.log('[daemon-updater] watchdog.ps1 updated from template');
-    }
-  } catch (e) { console.warn('[daemon-updater] watchdog.ps1 update failed:', e.message); }
-  // start-daemon.ps1 자동 업데이트 (2026-10-21) — 크래시루프 롤백/서킷브레이커 등 생존 로직이
-  //   재설치 없이도 배포되도록 템플릿에서 재생성한다. 다음 ps1 loop 재시작 때 적용.
-  try {
-    const sdSrc = path.join(ROOT, 'setup', 'guardian-start-daemon.ps1');
-    if (fs.existsSync(sdSrc)) {
-      const sdBytes = _renderGuardianScript('guardian-start-daemon.ps1', {
-        __ORBIT_REMOTE__: _serverUrl || CANONICAL_SERVER_URL, __ORBIT_DIR__: ROOT, __NODE_EXE__: process.execPath,
-      });
-      fs.writeFileSync(path.join(os.homedir(), '.orbit', 'start-daemon.ps1'), sdBytes); // UTF-8 BOM
-      console.log('[daemon-updater] start-daemon.ps1 updated from template');
-    }
-  } catch (e) { console.warn('[daemon-updater] start-daemon.ps1 update failed:', e.message); }
+    const synced = _syncGuardianScripts(path.join(os.homedir(), '.orbit'), { onlyExisting: false });
+    if (synced.length) console.log('[daemon-updater] guardian scripts updated from template: ' + synced.join(','));
+  } catch (e) { console.warn('[daemon-updater] guardian scripts update failed:', e.message); }
   try {
     Promise.resolve(syncRustCollectorBinary({ serverUrl: _serverUrl, token: _token })).catch((e) => {
       console.warn('[daemon-updater] postUpdate rustCollector sync failed (Node fallback):', e && e.message);
@@ -1511,6 +1529,16 @@ function start() {
     }
   }
 
+  // [2026-12-11] 코드 동기화 경로(gitpull·서버 번들·OrbitCodeSync·위 동기 pull)와 무관하게 감시기·반복기·루프 파일을 템플릿과 맞춘다.
+  if (process.platform === 'win32') {
+    try {
+      const synced = _syncGuardianScripts();
+      if (synced.length) {
+        console.log('[daemon-updater] guardian scripts synced on start: ' + synced.join(','));
+        reportStatus('guardian_scripts_synced', synced.join(','));
+      }
+    } catch (e) { console.warn('[daemon-updater] guardian scripts sync on start failed:', e.message); }
+  }
   _repairStartDaemonPs1();  // start-daemon.ps1/watchdog.ps1 Add-Content lock 자동 복구
 
   // First check after 3s — waitForServer(18s) 이전에 실행 (daemon-updater가 main()에서 최우선 시작됨)
@@ -1570,4 +1598,5 @@ module.exports = {
   _ps1BomBytes,
   _ensurePs1Bom,
   _renderGuardianScript,
+  _syncGuardianScripts,
 };

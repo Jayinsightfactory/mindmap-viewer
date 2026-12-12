@@ -114,33 +114,77 @@ function Guardian-GitSync {
 #   - 사용자 세션 반복기가 있으면 그대로(세션 0 사본이 같이 있고 감시기가 세션 0 이면 세션 0 사본만 PID 로 내림).
 #   - 감시기가 세션 0(SYSTEM) + 로그인 사용자 있음 → 세션 0 사본을 PID 로 내리고 OrbitDaemon 작업으로만 띄운다.
 #     작업이 실패해도 Start-Process 하지 않는다(사용자 세션의 OrbitWatchdog 작업·HKCU Run 이 사용자 세션에서 띄움, 2분 뒤 재시도).
-#   - 감시기가 세션 0 + 로그인 사용자 없음(부팅 직후) → 원래 안전장치대로 Start-Process(명령 수신·heartbeat 유지).
-#     로그인하면 다음 주기(2분)에 위 규칙으로 사용자 세션 사본과 교체된다.
 #   - 감시기가 사용자 세션(OrbitWatchdog 작업)에서 돎 → 기존대로 작업 먼저, 실패 시 Start-Process(같은 사용자 세션).
+# [2026-12-11] 'spawn'(로그인 전 SYSTEM 이 세션 0 으로 직접 띄우기)을 없애고 'wait' 로 바꿨다 .
+#   12-11 08:59:26 DESKTOP-L0C2IOT: 절전 해제 같은 초에 SYSTEM 감시기가 로그인 사용자 없음으로 보고 세션 0 반복기를 띄움 .
+#   1초 뒤 직원 로그온 → 직원 세션 반복기가 세션 0 사본을 못 보고(명령줄이 비어 보임) 공용 로그 잠금으로 0초 실패를 26분 반복 .
+#   로그인 전에는 키보드 후크·화면 캡처·유휴 판정이 모두 비어(세션 0) 수집할 것이 없고, 명령 수신은 이 감시기가 직접 한다 .
+#   - 감시기 세션 0 + 로그인 사용자 없음 → 'wait'(아무것도 안 띄움). 로그온 작업(AtLogOn)·HKCU Run 이 사용자 세션에서 띄운다 .
+#   - 감시기 세션 0 + 로그온·절전 해제 뒤 GraceSec(300초) 안 → 'wait'. 로그온 작업에 먼저 기회를 주고 교체·정리도 미룬다 .
 function Get-GuardianStartPlan {
   param(
     [bool]$GuardianIsSession0,
     [bool]$UserLoggedOn,
     [int[]]$LoopSessions = @(),
-    [int[]]$WorkerSessions = @()
+    [int[]]$WorkerSessions = @(),
+    [int]$SinceWakeSec = 999999,
+    [int]$SinceLogonSec = 999999,
+    [int]$GraceSec = 300
   )
   $s0Loops   = @($LoopSessions   | Where-Object { $_ -eq 0 }).Count
   $userLoops = @($LoopSessions   | Where-Object { $_ -ne 0 }).Count
   $s0Workers = @($WorkerSessions | Where-Object { $_ -eq 0 }).Count
-  $stopS0 = [bool]($GuardianIsSession0 -and $UserLoggedOn -and (($s0Loops + $s0Workers) -gt 0))
+  $settling = [bool]($GuardianIsSession0 -and $UserLoggedOn -and (($SinceLogonSec -lt $GraceSec) -or ($SinceWakeSec -lt $GraceSec)))
+  $stopS0 = [bool]($GuardianIsSession0 -and $UserLoggedOn -and (-not $settling) -and (($s0Loops + $s0Workers) -gt 0))
   $action = 'none'
   if ($userLoops -gt 0) {
     $action = 'none'
   } elseif (($s0Loops -gt 0) -and (-not $stopS0)) {
     $action = 'none'
-  } elseif ($GuardianIsSession0 -and $UserLoggedOn) {
-    $action = 'task-only'
+  } elseif ($GuardianIsSession0 -and (-not $UserLoggedOn)) {
+    $action = 'wait'
+  } elseif ($settling) {
+    $action = 'wait'
   } elseif ($GuardianIsSession0) {
-    $action = 'spawn'
+    $action = 'task-only'
   } else {
     $action = 'task-then-spawn'
   }
   return [pscustomobject]@{ Action = $action; StopSession0 = $stopS0 }
+}
+
+# [2026-12-11] 죽음 집계 판정. 예전에는 로그인 전·로그온 직후에도 2분마다 dead 를 세어 15번이면 자가 재설치까지 갔다 .
+#   살아 있음 → reset, 로그인 사용자 없음 → hold(셀 것이 없음), 로그온·절전 해제 GraceSec 안 → hold, 그 밖 → count .
+function Get-DeadCycleAction {
+  param(
+    [bool]$Alive,
+    [bool]$UserLoggedOn,
+    [int]$SinceWakeSec = 999999,
+    [int]$SinceLogonSec = 999999,
+    [int]$GraceSec = 300
+  )
+  if ($Alive) { return 'reset' }
+  if (-not $UserLoggedOn) { return 'hold' }
+  if (($SinceLogonSec -lt $GraceSec) -or ($SinceWakeSec -lt $GraceSec)) { return 'hold' }
+  return 'count'
+}
+
+# [2026-12-11] 감시 서비스 루프 다시 읽기 판정 .
+#   NSSM 서비스는 부팅 때 읽은 watchdog-loop.ps1 을 메모리에 들고 돈다(DESKTOP-L0C2IOT: 11-12 부팅 때 읽은 1800초, clean-install 이 덮어쓴 값) .
+#   이 감시기는 그 루프 프로세스 안에서 매 주기 실행되므로, 루프 파일이 루프 시작 뒤에 바뀌었으면 루프만 끝낸다 .
+#   NSSM(AppExit Restart, 5초)이 새 파일로 루프를 다시 띄운다. 서비스 자체는 멈추지 않고, 워커는 건드리지 않는다 .
+#   NSSM 아래가 아닌 루프(HKCU Run 백업)는 다시 띄울 주체가 없어 건드리지 않는다 .
+function Get-LoopReloadAction {
+  param(
+    [bool]$InLoop,
+    [string]$ParentName = '',
+    [datetime]$LoopStart = [datetime]::MinValue,
+    [datetime]$LoopFileWrite = [datetime]::MinValue
+  )
+  if (-not $InLoop) { return 'none' }
+  if ($ParentName -notmatch '^nssm(\.exe)?$') { return 'none' }
+  if ($LoopFileWrite -gt $LoopStart.AddSeconds(5)) { return 'exit-for-nssm-restart' }
+  return 'none'
 }
 # <<< guardian-start-plan
 
@@ -152,6 +196,28 @@ function Guardian-UserLoggedOn {
     if ($ex) { return $true }
   } catch {}
   return $false
+}
+
+# [2026-12-11] 절전 해제(또는 부팅) 뒤 경과 초, 마지막 로그온 뒤 경과 초 .
+#   절전 해제 = System 로그 Power-Troubleshooter 1, 로그온 = 세션별 첫 explorer.exe 시작 시각(가장 최근 세션) .
+#   로그인 사용자는 있는데 explorer 가 아직 없으면 지금 막 로그온하는 중으로 보고 0 .
+function Guardian-SettleAges {
+  $now = Get-Date
+  $wake = $null
+  try { $wake = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch {}
+  try {
+    $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 } -MaxEvents 1 -ErrorAction Stop
+    if ($ev -and ((-not $wake) -or ($ev.TimeCreated -gt $wake))) { $wake = $ev.TimeCreated }
+  } catch {}
+  $logon = $null
+  try {
+    $ex = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Where-Object { $_.SessionId -gt 0 })
+    $firsts = @($ex | Group-Object SessionId | ForEach-Object { ($_.Group | Sort-Object CreationDate | Select-Object -First 1).CreationDate })
+    if ($firsts.Count -gt 0) { $logon = ($firsts | Sort-Object | Select-Object -Last 1) }
+  } catch {}
+  $sw = 999999; if ($wake) { $sw = [int][Math]::Max(0, ($now - $wake).TotalSeconds) }
+  $sl = 999999; if ($logon) { $sl = [int][Math]::Max(0, ($now - $logon).TotalSeconds) }
+  return [pscustomobject]@{ SinceWake = $sw; SinceLogon = $sl; HasExplorer = [bool]$logon }
 }
 
 function Guardian-FindLoops {
@@ -175,11 +241,15 @@ function Guardian-EnsureStartDaemon {
   $guardS0 = $false
   try { $guardS0 = ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) } catch {}
   $loggedOn = Guardian-UserLoggedOn
+  $ages = Guardian-SettleAges
+  $sinceLogon = $ages.SinceLogon
+  if ($loggedOn -and (-not $ages.HasExplorer)) { $sinceLogon = 0 }
   $loops = Guardian-FindLoops
   $workers = Guardian-FindWorkers
   $plan = Get-GuardianStartPlan -GuardianIsSession0 $guardS0 -UserLoggedOn $loggedOn `
     -LoopSessions @($loops | ForEach-Object { [int]$_.SessionId }) `
-    -WorkerSessions @($workers | ForEach-Object { [int]$_.SessionId })
+    -WorkerSessions @($workers | ForEach-Object { [int]$_.SessionId }) `
+    -SinceWakeSec $ages.SinceWake -SinceLogonSec $sinceLogon
 
   if ($plan.StopSession0) {
     # 광역 종료 금지 — 세션 0 의 start-daemon 반복기 먼저(재기동 막기), 그 다음 세션 0 personal-agent 만 PID 로 .
@@ -192,14 +262,11 @@ function Guardian-EnsureStartDaemon {
 
   switch ($plan.Action) {
     'none' { return $true }
-    'spawn' {
-      # 로그인 전(부팅 직후) — 원래 안전장치. 로그인하면 다음 주기에 사용자 세션 사본으로 교체된다.
-      Start-Process powershell.exe -ArgumentList @(
-        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-WindowStyle', 'Hidden', '-File', "`"$startDaemon`""
-      ) -WindowStyle Hidden
-      Log-Wd 'start-daemon.ps1 spawned (no user logged on; session0 until logon)'
-      return $true
+    'wait' {
+      # [2026-12-11] 세션 0 으로는 띄우지 않는다. 로그온 작업(AtLogOn)·HKCU Run·사용자 세션 OrbitWatchdog 가 사용자 세션에서 띄운다 .
+      if (-not $loggedOn) { Log-Wd 'no user logged on - waiting for logon (no session0 start)' }
+      else { Log-Wd "logon/wake settling (logon ${sinceLogon}s, wake $($ages.SinceWake)s) - waiting for logon task" }
+      return $false
     }
     default {
       # 'task-only'(감시기=SYSTEM, 사용자 로그인) / 'task-then-spawn'(감시기=사용자 세션)
@@ -216,6 +283,7 @@ function Guardian-EnsureStartDaemon {
         Guardian-Report 'guardian-session0-task-fail' "OrbitDaemon task rc=$taskRc; session0 fallback skipped"
         return $false
       }
+      if ($guardS0) { return $false }  # 세션 0 감시기는 어떤 경로로도 Start-Process 하지 않는다(이중 방어) .
       Log-Wd 'OrbitDaemon task did not start daemon - fallback (user-session guardian)'
       Start-Process powershell.exe -ArgumentList @(
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -348,17 +416,84 @@ try {
   }
 } catch {}
 
+# >>> orbit-worker-alive (start-daemon / watchdog / install.ps1 share this block byte-for-byte; tests/unit/morning-race-guard.test.js) .
+# [2026-12-11] 수집 프로그램이 살아 있나 판정 공용 함수 .
+#   직원 권한에서는 SYSTEM(세션 0) node 의 CommandLine 이 비어 보여 personal-agent 이름 검사로는 못 찾는다 .
+#   그래서 워커가 20초마다 쓰는 ~/.orbit/worker-alive.json(pid, ts) 과 Get-Process(세션 번호는 권한과 무관하게 보임)로 한 번 더 본다 .
+#   CommandLine 이 보이면 그대로 쓰고, 안 보이면 신호 파일이 90초 안이고 그 PID 가 node 로 살아 있을 때만 살아 있음 .
+function Get-OrbitWorkerVerdict {
+  param(
+    [int[]]$CmdlineSessions = @(),
+    [int]$HbPid = 0,
+    [double]$HbAgeSec = -1,
+    [int]$HbPidSession = -1,
+    [int]$MySession = -1,
+    [int]$FreshSec = 90
+  )
+  $cs = @($CmdlineSessions)
+  if ($cs.Count -gt 0) {
+    $s = [int]$cs[0]
+    if ($MySession -ge 0 -and ($cs -contains $MySession)) { $s = $MySession }
+    return [pscustomobject]@{ Alive = $true; Source = 'cmdline'; Session = $s; OtherSession = [bool]($MySession -ge 0 -and $s -ne $MySession) }
+  }
+  if ($HbPid -gt 0 -and $HbAgeSec -ge -60 -and $HbAgeSec -le $FreshSec -and $HbPidSession -ge 0) {
+    return [pscustomobject]@{ Alive = $true; Source = 'heartbeat'; Session = $HbPidSession; OtherSession = [bool]($MySession -ge 0 -and $HbPidSession -ne $MySession) }
+  }
+  return [pscustomobject]@{ Alive = $false; Source = 'none'; Session = -1; OtherSession = $false }
+}
+
+function Get-OrbitWorkerState {
+  param([string]$OrbitDir = "$env:USERPROFILE\.orbit", [string]$CmdlinePattern = '*personal-agent*')
+  $cmdSessions = @()
+  try {
+    $cmdSessions = @(Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -like $CmdlinePattern } | ForEach-Object { [int]$_.SessionId })
+  } catch {}
+  $hbPid = 0; $hbAge = -1; $hbSess = -1
+  $hbFile = Join-Path $OrbitDir 'worker-alive.json'
+  for ($try = 0; $try -lt 2; $try++) {
+    try {
+      if (-not (Test-Path $hbFile)) { break }
+      $hb = Get-Content $hbFile -Raw -ErrorAction Stop | ConvertFrom-Json
+      $hbPid = [int]$hb.pid
+      $hbAge = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$hb.ts) / 1000.0
+      $p = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+      if ($p -and $p.ProcessName -eq 'node') { $hbSess = [int]$p.SessionId }
+      break
+    } catch { Start-Sleep -Milliseconds 500 }
+  }
+  $my = -1
+  try { $my = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {}
+  $v = Get-OrbitWorkerVerdict -CmdlineSessions $cmdSessions -HbPid $hbPid -HbAgeSec $hbAge -HbPidSession $hbSess -MySession $my
+  $v | Add-Member -NotePropertyName Pid -NotePropertyValue $hbPid -Force
+  $v | Add-Member -NotePropertyName MySession -NotePropertyValue $my -Force
+  return $v
+}
+# <<< orbit-worker-alive
+
 # ── Worker alive check ───────────────────────────────────────────────────────
+# [2026-12-11] 명령줄 검사만 하면 직원 권한 감시기가 세션 0 사본을 못 봐서 dead 를 세고 자가 재설치까지 갔다 -> 공용 판정 .
 $alive = $false
+$wv = $null
 try {
-  $nodeProcs = Get-WmiObject Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*personal-agent*' }
-  if ($nodeProcs) { $alive = $true }
+  $wv = Get-OrbitWorkerState
+  $alive = [bool]$wv.Alive
+  if ($alive -and $wv.OtherSession) { Log-Wd "worker alive in another session (session $($wv.Session), via $($wv.Source)) - not counted dead" }
 } catch {}
 
 $deadFlag = "$env:USERPROFILE\.orbit\.dead-cycles"
 
-if (-not $alive) {
+$wdLoggedOn = Guardian-UserLoggedOn
+$wdAges = Guardian-SettleAges
+$wdSinceLogon = $wdAges.SinceLogon
+if ($wdLoggedOn -and (-not $wdAges.HasExplorer)) { $wdSinceLogon = 0 }
+$deadAction = Get-DeadCycleAction -Alive $alive -UserLoggedOn $wdLoggedOn -SinceWakeSec $wdAges.SinceWake -SinceLogonSec $wdSinceLogon
+
+if ((-not $alive) -and ($deadAction -eq 'hold')) {
+  # [2026-12-11] 로그인 전·로그온/절전 해제 직후: 죽음으로 세지 않고(자가 재설치 방지) 세션 0 으로 띄우지도 않는다 .
+  #   사용자 세션 감시기라면 여기서도 작업·반복기를 깨운다(같은 사용자 세션이라 안전) .
+  Guardian-EnsureStartDaemon | Out-Null
+} elseif (-not $alive) {
   Log-Wd 'worker dead - recovering'
 
   $crashInfo = ''
@@ -387,6 +522,15 @@ if (-not $alive) {
     Log-Wd "self-heal reinstall trigger (dead $dc cycles)"
     Guardian-Report 'guardian-selfheal-reinstall' "dead $dc cycles -> auto reinstall"
     try { Set-Content -Path $deadFlag -Value 0 -ErrorAction SilentlyContinue } catch {}
+    # [2026-12-11] 세션 0 사본 정리는 SYSTEM 감시기만 할 수 있다(직원 권한 재설치는 못 끈다) -> 재설치 전에 여기서 PID 로 내린다 .
+    try {
+      if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        $s0Left = @()
+        foreach ($p in @(Guardian-FindLoops | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $s0Left += "loop:$($p.ProcessId)" }
+        foreach ($p in @(Guardian-FindWorkers | Where-Object { $_.SessionId -eq 0 })) { Stop-Process -Id $p.ProcessId -Force -EA 0; $s0Left += "node:$($p.ProcessId)" }
+        if ($s0Left.Count -gt 0) { Log-Wd "session0 copy stopped before reinstall: $($s0Left -join ',')" }
+      }
+    } catch {}
     try {
       # [2026-06-18] iex는 AMSI가 긴 스크립트를 차단 + BOM 깨짐 → install-open과 동일하게
       # -OutFile로 받아 -File 실행. ORBIT_AUTO_REINSTALL는 env 상속으로 전달(Pause 안 멈춤).
@@ -412,3 +556,19 @@ if (-not $alive) {
   } catch { Log-Wd "session0 sweep error: $_" }
   Guardian-Report 'guardian-alive' 'lifeline ok'
 }
+
+# ── [2026-12-11] 감시 서비스 루프가 옛 내용(예: 1800초)으로 돌고 있으면 루프만 끝내 NSSM 이 새 파일로 다시 띄우게 한다 .
+try {
+  $loopFile = "$env:USERPROFILE\.orbit\watchdog-loop.ps1"
+  $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+  $inLoop = [bool]("$($me.CommandLine)" -like '*watchdog-loop.ps1*')
+  if ($inLoop -and (Test-Path $loopFile)) {
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($me.ParentProcessId)" -ErrorAction SilentlyContinue
+    $reload = Get-LoopReloadAction -InLoop $inLoop -ParentName "$($parent.Name)" -LoopStart $me.CreationDate -LoopFileWrite (Get-Item $loopFile).LastWriteTime
+    if ($reload -eq 'exit-for-nssm-restart') {
+      Log-Wd "watchdog-loop.ps1 changed after loop start ($($me.CreationDate.ToString('s'))) - loop exits, NSSM restarts it with the new file"
+      Guardian-Report 'guardian-loop-reload' ("loop started " + $me.CreationDate.ToString('s') + ", file " + (Get-Item $loopFile).LastWriteTime.ToString('s'))
+      [Environment]::Exit(0)
+    }
+  }
+} catch {}
