@@ -9,10 +9,13 @@
  *   POST /api/messenger/import    운영 PC 수집기가 보냄. 인증 = 카톡 수신과 같은 수신 토큰(새 비밀값 없음).
  *        { channel: 'wechat'|'whatsapp'|'email'|'line'|'kakao', messages: [{ external_message_id, chatroom, sender, message, created_at, ... }] }
  *        email(네이버웍스 업무 메일, 2026-12-02)만 subject(제목, 200자)와 meta(받는 사람·참조·메일함·첨부 목록, 16KB)를 더 받는다.
- *        첨부 파일 자체는 DB에 넣지 않는다(이름·크기·해시만 meta 에).
+ *        첨부 파일 바이트는 이 경로로 받지 않는다(이름·크기·해시만 meta 에). 사진·파일 바이트는 /media 로.
  *        중복 제거 = (channel, external_message_id) 유일. 같은 묶음을 다시 보내도 건수가 늘지 않는다.
  *        응답 imported + skipped = total (수집기는 이 합이 맞을 때만 보낸 묶음을 지운다 — 카톡과 같은 약속).
- *   GET  /api/messenger/messages  관리자만(server.js 에서 잠금). 카톡 조회와 같은 모양 + channel.
+ *   POST /api/messenger/media     (2026-12-12) 사진·파일 바이트 1건. 인증 = 수신 토큰. 같은 바이트는 sha256 으로 한 번만 저장.
+ *        { sha256, mime, data(base64) } — 최대 8MB. 저장한 바이트의 sha256 을 다시 계산해 다르면 받지 않는다.
+ *   GET  /api/messenger/media/:sha 메시지 사진·파일 바이트(관리자 또는 수신 토큰). 화면이 <img> 로 바로 쓴다.
+ *   GET  /api/messenger/messages  관리자만(server.js 에서 잠금). 카톡 조회와 같은 모양 + channel(+media_sha256).
  *   GET  /api/messenger/rooms     관리자만. 방별 건수·처음/마지막 시각만(글 내용 없음) — 들어오는지 확인용.
  *
  * 수신은 저장일 뿐이다. 전산 등록·발송·승인을 뜻하지 않는다.
@@ -28,6 +31,9 @@ const MAX_BATCH = 500;
 const MAX_TEXT = 8000;
 const MAX_SUBJECT = 200;
 const MAX_META_BYTES = 16 * 1024;
+const MAX_MEDIA_BYTES = 8 * 1024 * 1024;      // 사진 한 장 기준. 더 큰 파일은 운영 PC에만 둔다.
+const MEDIA_MIME = /^(image\/(jpeg|png|webp|gif|bmp)|application\/pdf|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet)$/;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
 // email meta 에 남길 수 있는 칸. 그 밖의 칸은 버린다(본문·원문 헤더 전체가 meta 로 새지 않게).
 const EMAIL_META_KEYS = ['to', 'cc', 'mailbox', 'mailId', 'thread_key', 'attachments'];
 
@@ -81,6 +87,8 @@ function normalize(msg, channel) {
   const collector = COLLECTORS.includes(msg.collector) ? msg.collector : 'manual';
   let subject = null;
   let meta = null;
+  const mediaSha = msg.media_sha256 == null ? null : clean(msg.media_sha256, 64).toLowerCase();
+  if (mediaSha && !SHA256_HEX.test(mediaSha)) return { error: 'bad-media-sha' };
   if (channel === 'email') {
     subject = clean(msg.subject, MAX_SUBJECT) || null;
     const m = normalizeMeta(msg.meta);
@@ -103,6 +111,7 @@ function normalize(msg, channel) {
       Boolean(msg.timestamp_approximate),
       subject,
       meta,
+      mediaSha,
     ],
   };
 }
@@ -154,6 +163,17 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
     // email 칸(2026-12-02). 기본값 없는 칸 추가라 표를 다시 쓰지 않는다. chat_id 인덱스는 migrations/0023 이 CONCURRENTLY 로 만든다.
     await db.query('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS subject TEXT');
     await db.query('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS meta JSONB');
+    // 사진·파일(2026-12-12). 바이트는 따로 표에 두고 글에는 sha256 만 남긴다(같은 사진을 여러 번 저장하지 않는다).
+    await db.query('ALTER TABLE messenger_messages ADD COLUMN IF NOT EXISTS media_sha256 TEXT');
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS messenger_media (
+        sha256 TEXT PRIMARY KEY,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        bytes BYTEA NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
     ready = true;
   }
 
@@ -178,8 +198,8 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
         try {
           const result = await db.query(
             `INSERT INTO messenger_messages
-               (channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type, attachment_name, collector, created_at, timestamp_approximate, subject, meta)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
+               (channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type, attachment_name, collector, created_at, timestamp_approximate, subject, meta, media_sha256)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15)
              ON CONFLICT (channel, external_message_id) DO NOTHING
              RETURNING id`,
             n.row
@@ -195,6 +215,93 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       res.json({ ok: true, channel, imported, skipped, rejected, total: body.messages.length });
     } catch (err) {
       console.error('[MessengerIntake] import error:', err.message);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // 사진·파일 바이트 한 건. 같은 바이트(sha256)는 한 번만 저장한다 — 방을 넘나들어도 한 벌.
+  router.post('/media', requireImportToken, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const sha256 = String(body.sha256 || '').trim().toLowerCase();
+      const mime = String(body.mime || '').trim().toLowerCase();
+      const data = String(body.data || '');
+      if (!SHA256_HEX.test(sha256)) return res.status(400).json({ error: 'sha256 (64 hex) required' });
+      if (!MEDIA_MIME.test(mime)) return res.status(415).json({ error: 'mime not allowed' });
+      if (!data) return res.status(400).json({ error: 'data (base64) required' });
+      const bytes = Buffer.from(data, 'base64');
+      if (!bytes.length) return res.status(400).json({ error: 'empty data' });
+      if (bytes.length > MAX_MEDIA_BYTES) return res.status(413).json({ error: `media too large (max ${MAX_MEDIA_BYTES})` });
+      const actual = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (actual !== sha256) return res.status(422).json({ error: 'sha256 mismatch' });
+
+      const db = getDb();
+      if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
+      await ensureTables(db);
+      const result = await db.query(
+        `INSERT INTO messenger_media (sha256, mime, size, bytes) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (sha256) DO NOTHING RETURNING sha256`,
+        [sha256, mime, bytes.length, bytes]
+      );
+      res.json({ ok: true, sha256, stored: Boolean(result && result.rowCount > 0), size: bytes.length, mime });
+    } catch (err) {
+      console.error('[MessengerIntake] media import error:', err.message);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // 이미 들어간 글에 사진 sha 를 달아 준다(글은 먼저 오고 사진은 나중에 올 수 있다).
+  router.post('/media-link', requireImportToken, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const channel = String(body.channel || '');
+      const externalId = clean(body.external_message_id, 200);
+      const sha256 = String(body.sha256 || '').trim().toLowerCase();
+      if (!CHANNELS.includes(channel)) return res.status(400).json({ error: 'unknown channel' });
+      if (!externalId) return res.status(400).json({ error: 'external_message_id required' });
+      if (!SHA256_HEX.test(sha256)) return res.status(400).json({ error: 'sha256 (64 hex) required' });
+      const db = getDb();
+      if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
+      await ensureTables(db);
+      const stored = await db.query('SELECT 1 FROM messenger_media WHERE sha256 = $1', [sha256]);
+      if (!(stored && stored.rows && stored.rows.length)) return res.status(404).json({ error: 'media not stored' });
+      const result = await db.query(
+        'UPDATE messenger_messages SET media_sha256 = $1 WHERE channel = $2 AND external_message_id = $3',
+        [sha256, channel, externalId]
+      );
+      res.json({ ok: true, channel, external_message_id: externalId, sha256, linked: (result && result.rowCount) || 0 });
+    } catch (err) {
+      console.error('[MessengerIntake] media link error:', err.message);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // 화면이 <img> 로 바로 쓰는 바이트. 관리자 토큰 또는 수신 토큰(운영 PC·미니앱)이면 준다.
+  router.get('/media/:sha', async (req, res) => {
+    try {
+      const sha256 = String(req.params.sha || '').trim().toLowerCase();
+      if (!SHA256_HEX.test(sha256)) return res.status(400).json({ error: 'sha256 (64 hex) required' });
+      const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const provided = bearer || String(req.headers['x-messenger-import-token'] || '');
+      const providedBytes = crypto.createHash('sha256').update(provided).digest();
+      const expectedBytes = Buffer.from(String(importTokenSha256 || ''), 'hex');
+      const tokenOk = Boolean(provided) && expectedBytes.length === providedBytes.length
+        && crypto.timingSafeEqual(expectedBytes, providedBytes);
+      if (!tokenOk && !(bearer && await isAdmin(req))) return res.status(401).json({ error: 'Unauthorized' });
+
+      const db = getDb();
+      if (!db || !db.query) return res.status(503).json({ error: 'DB not available' });
+      await ensureTables(db);
+      const result = await db.query('SELECT mime, size, bytes FROM messenger_media WHERE sha256 = $1', [sha256]);
+      const row = result && result.rows && result.rows[0];
+      if (!row || !row.bytes) return res.status(404).json({ error: 'not found' });
+      const raw = Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+      res.set('Content-Type', row.mime);
+      res.set('Content-Length', String(raw.length));
+      res.set('Cache-Control', 'private, max-age=604800');
+      res.end(raw);
+    } catch (err) {
+      console.error('[MessengerIntake] media read error:', err.message);
       res.status(500).json({ error: 'Internal server error' });
     }
   });
@@ -231,7 +338,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       const count = await db.query(`SELECT COUNT(*) AS total FROM messenger_messages ${where}`, params);
       const data = await db.query(
         `SELECT id, channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type,
-                attachment_name, collector AS source, created_at, timestamp_approximate, subject, meta
+                attachment_name, media_sha256, collector AS source, created_at, timestamp_approximate, subject, meta
          FROM messenger_messages ${where}
          ORDER BY created_at DESC, id DESC
          LIMIT ${queryLimit} OFFSET ${queryOffset}`,

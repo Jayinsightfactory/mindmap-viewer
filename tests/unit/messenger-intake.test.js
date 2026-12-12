@@ -209,15 +209,16 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ channel: 'email', imported: 1, skipped: 0, total: 1 });
     const [sql, row] = inserts()[0];
-    expect(sql).toContain('subject, meta');
+    expect(sql).toContain('subject, meta, media_sha256');
     expect(sql).toContain('$14::jsonb');
-    expect(row).toHaveLength(14);
+    expect(row).toHaveLength(15);
     expect(row[0]).toBe('email');
     expect(row[2]).toBe('farm.example');
     expect(row[4]).toBe('sales@farm.example');
     expect(row[9]).toBe('official-api');
     expect(row[12]).toBe('연습 제목');
     expect(JSON.parse(row[13])).toEqual({ to: ['practice@nenova.example'], cc: [], mailbox: 'practice@nenova.example', mailId: 1001, thread_key: 't-1' });
+    expect(row[14]).toBeNull();                      // 메일은 미디어 바이트를 싣지 않는다
   });
 
   test('email meta keeps only allowed keys and the subject is capped at 200 chars', async () => {
