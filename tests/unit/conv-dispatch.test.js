@@ -53,9 +53,20 @@ function memoryStore() {
       return 1;
     },
     async createJob(job) {
-      const row = { ...job, status: 'queued', requested_at: new Date().toISOString() };
+      const allowed = ['queued', 'awaiting_run', 'running'];
+      const row = { ...job, status: allowed.includes(job.status) ? job.status : 'queued', requested_at: new Date().toISOString() };
       jobs.set(job.id, row);
       return { ...row };
+    },
+    // 실행 작업의 단계·로그·진행률 조각만 덧붙인다(2026-12-15).
+    async patchJob(id, patch = {}) {
+      const job = jobs.get(id);
+      if (!job) return null;
+      if (['queued', 'running', 'done', 'awaiting_approval', 'sent', 'failed', 'canceled'].includes(String(patch.status))) job.status = patch.status;
+      for (const key of ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested']) {
+        if (patch[key] !== undefined) job[key] = patch[key];
+      }
+      return { ...job };
     },
     async getJob(id) { return jobs.has(id) ? { ...jobs.get(id) } : null; },
     async listJobs({ status, limit = 30 }) {
@@ -289,6 +300,51 @@ describe('대화 전달 관제 공용 상태', () => {
     expect(again.body.job.send_only).toBe(true);
     const sent = await call(server, { method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/send`, body: { state: 'sent' } });
     expect(sent.body.job.status).toBe('sent');
+
+    // 실행 작업(입고·도착원가·지출결의서) — 단계·진행률·로그가 같이 저장되고, 워커가 가져가지 않는다.
+    const act = await call(server, {
+      method: 'POST', path: '/api/conv-dispatch/jobs',
+      body: {
+        kind: 'action', status: 'awaiting_run', channel: 'kakao', room: '수입방',
+        source_message_id: 'm-10', media_sha256: 'e'.repeat(64), filename: '50-2 인보이스.xlsx',
+        instruction: '입고 올려줘', target_channel: 'kakao', target_room: '수입방',
+        action: 'stock_in', action_params: { orderYear: '2026' },
+        steps: [{ key: 'collect', label: '첨부 받기', state: 'running' }, { key: 'preview', label: '엑셀 판독', state: 'pending' }],
+        progress: { total: 2, done: 0, percent: 0, stage: 'collect', stage_label: '첨부 받기', stopped_at: '', can_resume: false },
+        logs: [{ at: '2026-12-15T01:00:00.000Z', line: '전산 입고 업로드 — 시작' }],
+      },
+    });
+    expect(act.status).toBe(201);
+    expect(act.body.job.kind).toBe('action');
+    expect(act.body.job.status).toBe('awaiting_run');
+    expect(act.body.job.action).toBe('stock_in');
+    expect(act.body.job.steps).toHaveLength(2);
+    expect(act.body.job.progress.percent).toBe(0);
+    expect(act.body.job.logs[0].line).toContain('시작');
+
+    // 실행 작업은 queued 가 아니므로 워커가 가져가지 않는다(화면이 한 단계씩 민다).
+    const none = await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } });
+    expect(none.body.job).toBe(null);
+
+    // 한 단계 실행 → 진행률·단계 갱신이 그대로 남는다.
+    const patched = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${act.body.job.id}/patch`,
+      body: {
+        status: 'running',
+        steps: [{ key: 'collect', label: '첨부 받기', state: 'done' }, { key: 'preview', label: '엑셀 판독', state: 'running' }],
+        progress: { total: 2, done: 1, percent: 50, stage: 'preview', stage_label: '엑셀 판독', stopped_at: '', can_resume: false },
+        logs: [{ at: '2026-12-15T01:00:00.000Z', line: '전산 입고 업로드 — 시작' }, { at: '2026-12-15T01:00:05.000Z', line: '첨부를 받았습니다' }],
+        action_state: { attachment: { name: '50-2 인보이스.xlsx', bytes: 1234 } },
+      },
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.body.job.progress.percent).toBe(50);
+    expect(patched.body.job.logs).toHaveLength(2);
+    expect(patched.body.job.action_state.attachment.bytes).toBe(1234);
+    expect(patched.body.job.action).toBe('stock_in');
+
+    const view = await call(server, { path: `/api/conv-dispatch/jobs/${act.body.job.id}` });
+    expect(view.body.job.progress.stage).toBe('preview');
   });
 
   test('승인 대기 작업을 거절하면 취소되고, 승인 대기가 아니면 승인 주소는 409', async () => {
@@ -409,6 +465,41 @@ describe('대화 전달 관제 SQL 경로', () => {
     const sql = db.calls.map((c) => c.sql).find((s) => s.includes('UPDATE conv_dispatch_jobs SET status'));
     expect(sql).toContain("WHEN $2 = 'blocked' THEN 'done'");
     expect(sql).toContain("ELSE 'sent'");
+  });
+
+  test('실행 작업의 단계·로그는 payload 칸에 통째로 보관된다(웹·MOYI 같은 진행률)', async () => {
+    const row = {
+      id: 'act_1', status: 'running', kind: 'action', instruction: '입고 올려줘',
+      payload: JSON.stringify({
+        action: 'stock_in',
+        steps: [{ key: 'collect', label: '첨부 받기', state: 'done' }],
+        progress: { total: 5, done: 1, percent: 20 },
+        logs: [{ at: '2026-12-15T01:00:00.000Z', line: '시작' }],
+      }),
+    };
+    const db = fakeDb({ job: row });
+    const store = createRouter.createStore(db);
+    await store.ensureTables();
+    const ddl = db.calls.map((c) => c.sql).join(' ');
+    expect(ddl).toContain('ADD COLUMN IF NOT EXISTS payload TEXT');
+
+    // 읽을 때 payload 조각이 작업 최상위로 펼쳐진다(화면이 job.steps 로 바로 읽는다).
+    const job = await store.getJob('act_1');
+    expect(job.action).toBe('stock_in');
+    expect(job.steps).toHaveLength(1);
+    expect(job.progress.percent).toBe(20);
+    expect(job.logs[0].line).toBe('시작');
+    expect(job.status).toBe('running');
+
+    // 덧붙이기도 payload 로 나간다(다른 칸·기존 단계는 건드리지 않는다).
+    await store.patchJob('act_1', {
+      status: 'awaiting_approval',
+      steps: [{ key: 'collect', label: '첨부 받기', state: 'done' }, { key: 'preview', label: '엑셀 판독', state: 'running' }],
+      progress: { total: 5, done: 2, percent: 40 },
+    });
+    const patchSql = db.calls.map((c) => c.sql).reverse().find((s) => s.startsWith('UPDATE conv_dispatch_jobs SET'));
+    expect(patchSql).toContain('payload = $');
+    expect(patchSql).toContain('status = $');
   });
 
   test('승인 대기 표시도 sent로 바꾸지 않고, 승인은 큐로 되돌린다', async () => {

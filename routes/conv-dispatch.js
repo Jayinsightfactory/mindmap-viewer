@@ -34,6 +34,13 @@ const MAX_TRANS_BATCH = 200;
 const MAX_HISTORY_BATCH = 50;
 const STATE_KEYS = ['labels', 'watch', 'target_room', 'target_pinned'];
 const JOB_STATUS = ['queued', 'running', 'done', 'awaiting_approval', 'sent', 'failed', 'canceled'];
+// 실행 작업(입고 업로드·도착원가·지출결의서)은 «큐에 바로 넣지 않는다» — 화면이 한 단계씩 부른다.
+// 그래서 처음 상태를 awaiting_run 으로 둘 수 있고, 워커는 queued 만 가져가므로 서로 엉키지 않는다.
+const JOB_CREATE_STATUS = ['queued', 'awaiting_run', 'running'];
+// 작업 기록에 함께 보관하는 «실행 상태» 조각들(단계·진행률·로그·승인).
+//   이 값이 없으면 웹과 MOYI 가 같은 진행률을 볼 수 없다(2026-12-15 실측: 큐에 늘 비어 있었다).
+const JOB_PAYLOAD_KEYS = ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'started_at', 'finished_at', 'approved_by'];
+const PAYLOAD_MAX_TEXT = 60000;
 const CHANNELS = ['kakao', 'whatsapp', 'wechat', 'email', 'line'];
 
 const clean = (value, max) => String(value == null ? '' : value)
@@ -83,6 +90,8 @@ function createStore(db) {
     await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS approval_required BOOLEAN DEFAULT FALSE');
     await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ');
     await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS send_only BOOLEAN DEFAULT FALSE');
+    // 실행 작업의 단계·진행률·로그·승인 조각을 통째로 담는 칸(양쪽 화면이 통째로 읽고 통째로 쓴다).
+    await db.query('ALTER TABLE conv_dispatch_jobs ADD COLUMN IF NOT EXISTS payload TEXT');
     await db.query('CREATE INDEX IF NOT EXISTS idx_conv_dispatch_jobs_status ON conv_dispatch_jobs(status, requested_at)');
     await db.query('CREATE INDEX IF NOT EXISTS idx_conv_dispatch_trans_at ON conv_dispatch_trans(at)');
     ready = true;
@@ -202,15 +211,57 @@ function createStore(db) {
 
     async createJob(job) {
       await ensureTables();
+      const status = JOB_CREATE_STATUS.includes(String(job.status)) ? String(job.status) : 'queued';
+      const payload = payloadText(job);
       await db.query(
         `INSERT INTO conv_dispatch_jobs(id, status, kind, channel, room, source_message_id, media_sha256, filename,
-           instruction, template_id, target_channel, target_room, auto_run, requested_by, approval_required)
-         VALUES($1,'queued',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-        [job.id, job.kind || 'file', job.channel, job.room, job.source_message_id, job.media_sha256, job.filename,
+           instruction, template_id, target_channel, target_room, auto_run, requested_by, approval_required, payload)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [job.id, status, job.kind || 'file', job.channel, job.room, job.source_message_id, job.media_sha256, job.filename,
           job.instruction, job.template_id, job.target_channel, job.target_room,
-          Boolean(job.auto_run), job.requested_by, Boolean(job.approval_required)]
+          Boolean(job.auto_run), job.requested_by, Boolean(job.approval_required), payload]
       );
       return this.getJob(job.id);
+    },
+
+    /**
+     * 실행 상태 조각만 덧붙인다(단계·로그·진행률·승인). 상태(status)도 함께 바꿀 수 있다.
+     *   화면이 한 단계씩 실행할 때마다 부르는 길이다. 다른 칸(결과·보냄·오류)은 건드리지 않는다.
+     */
+    async patchJob(id, patch = {}) {
+      await ensureTables();
+      const current = await this.getJob(id);
+      if (!current) return null;
+      const merged = { ...(current.payload || {}) };
+      for (const key of JOB_PAYLOAD_KEYS) {
+        if (patch[key] !== undefined) merged[key] = patch[key];
+      }
+      const fields = [];
+      const params = [id];
+      if (JOB_STATUS.includes(String(patch.status))) {
+        params.push(String(patch.status));
+        fields.push(`status = $${params.length}`);
+      }
+      if (patch.error !== undefined) {
+        params.push(clean(patch.error, 500) || null);
+        fields.push(`error = $${params.length}`);
+      }
+      if (patch.result_sha256 !== undefined) {
+        params.push(clean(patch.result_sha256, 64).toLowerCase() || null);
+        fields.push(`result_sha256 = $${params.length}`);
+      }
+      if (patch.result_name !== undefined) {
+        params.push(clean(patch.result_name, 200) || null);
+        fields.push(`result_name = $${params.length}`);
+      }
+      params.push(JSON_TEXT(merged));
+      fields.push(`payload = $${params.length}`);
+      const result = await db.query(
+        `UPDATE conv_dispatch_jobs SET ${fields.join(', ')} WHERE id = $1 RETURNING *`,
+        params
+      );
+      const row = result && result.rows && result.rows[0];
+      return row ? mapJob(row) : null;
     },
 
     async getJob(id) {
@@ -310,7 +361,9 @@ function createStore(db) {
 }
 
 function mapJob(row) {
+  const payload = parseJson(row.payload) || {};
   return {
+    ...payload,
     id: row.id,
     status: row.status,
     kind: row.kind || 'file',
@@ -327,6 +380,7 @@ function mapJob(row) {
     approval_required: Boolean(row.approval_required),
     approved_at: row.approved_at || null,
     send_only: Boolean(row.send_only),
+    payload,
     result: row.result_sha256 || row.result_name || row.result_url
       ? { sha256: row.result_sha256, name: row.result_name, summary: row.result_summary, url: row.result_url }
       : null,
@@ -335,11 +389,21 @@ function mapJob(row) {
     requested_by: row.requested_by,
     requested_at: row.requested_at,
     claimed_at: row.claimed_at,
-    finished_at: row.finished_at,
+    finished_at: payload.finished_at || row.finished_at,
     sent_at: row.sent_at,
     send_state: row.send_state,
     send_reason: row.send_reason,
   };
+}
+
+/** 작업 만들 때 함께 저장할 실행 상태 조각만 골라 JSON 글자로 만든다(너무 크면 자른다). */
+function payloadText(job = {}) {
+  const payload = {};
+  for (const key of JOB_PAYLOAD_KEYS) if (job[key] !== undefined) payload[key] = job[key];
+  if (!Object.keys(payload).length) return null;
+  const text = JSON_TEXT(payload);
+  if (text.length <= PAYLOAD_MAX_TEXT) return text;
+  return JSON_TEXT({ ...payload, logs: (payload.logs || []).slice(-20), action_state: {} });
 }
 
 // ─── 입력 검사 (화면과 워커가 서로 다른 말을 쓰지 않게 한 곳에서) ───────────────
@@ -642,7 +706,9 @@ function createConvDispatchRouter({
       if (!targetRoom) return res.status(400).json({ error: 'target_room required' });
       const job = {
         id: `job_${crypto.randomBytes(8).toString('hex')}`,
-        kind: body.kind === 'send' ? 'send' : 'file',
+        kind: body.kind === 'send' ? 'send' : (body.kind === 'action' ? 'action' : 'file'),
+        // 실행 작업(kind='action')은 화면이 단계를 밀어 주므로 'awaiting_run' 으로 태어난다 — 워커가 가져가지 않는다.
+        status: body.status,
         channel: CHANNELS.includes(String(body.channel)) ? String(body.channel) : 'kakao',
         room: clean(body.room, 200),
         source_message_id: sourceMessageId,
@@ -659,8 +725,22 @@ function createConvDispatchRouter({
           : body.approval_required === true,
         requested_by: clean(body.requested_by, 80),
       };
+      // 실행 상태 조각(단계·진행률·로그·승인)은 같이 저장한다 — 웹·MOYI 가 같은 진행률을 본다.
+      for (const key of JOB_PAYLOAD_KEYS) if (body[key] !== undefined) job[key] = body[key];
       const created = await getStore().createJob(job);
       res.status(201).json({ ok: true, job: created });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // 실행 작업의 단계·진행률·로그·승인 조각을 한 번에 갱신한다(화면이 한 단계씩 실행할 때 부른다).
+  router.post('/jobs/:id/patch', guard, async (req, res) => {
+    try {
+      const body = (req.body || {}).patch && typeof req.body.patch === 'object' ? req.body.patch : (req.body || {});
+      const job = await getStore().patchJob(clean(req.params.id, 80), body);
+      if (!job) return res.status(404).json({ error: 'not found' });
+      res.json({ ok: true, job });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
