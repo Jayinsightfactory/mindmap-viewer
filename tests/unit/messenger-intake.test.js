@@ -63,6 +63,25 @@ describe('Messenger intake (WeChat · WhatsApp)', () => {
 
   const inserts = () => db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO messenger_messages'));
 
+  test('partial validation failure is non-2xx for old collectors, with exact indexed receipts', async () => {
+    const response = await call(server, { token: 'test-token', body: { channel: 'whatsapp', messages: [good(), null, good({ external_message_id: 'later' })] } });
+    expect(response.status).toBe(422);
+    expect(response.body.ok).toBe(false);
+    expect(response.body.receipts).toEqual([{ index: 0, status: 'stored' }, { index: 1, status: 'rejected', reason: 'not-object' }, { index: 2, status: 'stored' }]);
+    expect(inserts()).toHaveLength(2);
+  });
+
+  test('a database failure preserves successful following rows and cannot report success', async () => {
+    const original = db.query.getMockImplementation();
+    db.query.mockImplementation(async (sql, params) => {
+      if (sql.includes('INSERT INTO messenger_messages') && params[1] === 'fail') throw Object.assign(new Error('synthetic'), { code: '08006' });
+      return original(sql, params);
+    });
+    const response = await call(server, { token: 'test-token', body: { channel: 'whatsapp', messages: [good({ external_message_id: 'fail' }), good()] } });
+    expect(response.status).toBe(503);
+    expect(response.body.receipts).toEqual([{ index: 0, status: 'retry', reason: 'db-error' }, { index: 1, status: 'stored' }]);
+  });
+
   test('LINE intake deduplicates and rejects lossy text instead of silently truncating', async () => {
     const row=good({external_message_id:'line-export-test',chat_id:'line-business'});
     const body={channel:'line',messages:[row]};

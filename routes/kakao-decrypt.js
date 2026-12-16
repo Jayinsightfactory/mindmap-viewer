@@ -1,5 +1,5 @@
 'use strict';
-const { readCursor, ARCHIVE_ID } = require('../lib/intake-read-cursor');
+const { readCursor, ARCHIVE_ID, archiveReadSource } = require('../lib/intake-read-cursor');
 /**
  * kakao-decrypt.js — 카카오톡 채팅 복호화 + 메시지 분석
  *
@@ -377,7 +377,7 @@ function createKakaoDecryptRouter({
   router.post('/import', requireImportToken, async (req, res) => {
     try {
       const db = getDb();
-      if (!db?.query) return res.json({ error: 'DB not available' });
+      if (!db?.query) return res.status(503).json({ error: 'DB not available' });
       await _ensureTables(db);
 
       const { messages, chatroom, source } = req.body;
@@ -387,12 +387,14 @@ function createKakaoDecryptRouter({
 
       let imported = 0;
       let skipped = 0;
+      const receipts = [];
 
-      for (const msg of messages) {
+      for (const [index, msg] of messages.entries()) {
+        if (!msg || typeof msg !== 'object') { skipped++; receipts.push({ index, status: 'rejected', reason: 'not-object' }); continue; }
         try {
           const text = msg.message || msg.text || msg.decrypted;
           const externalMessageId = String(msg.external_message_id || msg.id || '').trim();
-          if (!text || !externalMessageId) { skipped++; continue; }
+          if (!text || !externalMessageId) { skipped++; receipts.push({ index, status: 'rejected', reason: 'incomplete' }); continue; }
 
           const resolvedChatId = msg.chat_id || null;
           const resolvedChatroom = msg.chatroom || chatroom || 'unknown';
@@ -424,13 +426,17 @@ function createKakaoDecryptRouter({
             }
           }
           else skipped++;
+          receipts.push({ index, status: 'stored' });
         } catch (insertErr) {
-          console.error('[KakaoDecrypt] import row error:', insertErr.message);
+          console.error('[KakaoDecrypt] import row error:', insertErr.code || 'database-error');
           skipped++;
+          receipts.push({ index, status: 'retry', reason: 'db-error' });
         }
       }
 
-      res.json({ ok: true, imported, skipped, total: messages.length });
+      const failed = receipts.some(item => item.status !== 'stored');
+      res.status(failed ? (receipts.some(item => item.status === 'retry') ? 503 : 422) : 200)
+        .json({ ok: !failed, receiptVersion: 1, receipts, imported, skipped, total: messages.length });
     } catch (err) {
       console.error('[KakaoDecrypt] import error:', err.message);
       res.status(500).json({ error: err.message });
@@ -1143,7 +1149,7 @@ function createKakaoDecryptRouter({
 
       const dataRes = await db.query(
         `SELECT id, external_message_id, chat_id, chatroom, user_id, sender, message, message_type, source, created_at, timestamp_approximate, order_parsed, order_parsed_at, order_parser_version, (${ARCHIVE_ID})::text AS intake_id
-         FROM kakao_messages ${where}
+         FROM ${archiveReadSource(conditions)}
          ORDER BY created_at DESC, intake_id DESC
          LIMIT ${queryLimit} OFFSET ${queryOffset}`,
         params
@@ -1182,7 +1188,7 @@ function createKakaoDecryptRouter({
           MAX(created_at) as last_message,
           MAX(${ARCHIVE_ID})::text as latest_intake_id,
           COUNT(*) FILTER (WHERE created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul')) as today_count
-        FROM kakao_messages
+        FROM ${archiveReadSource()}
         GROUP BY chatroom
         ORDER BY message_count DESC
       `);
