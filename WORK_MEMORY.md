@@ -2818,3 +2818,16 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수
 
 - 후속 계약 확정: archive 순번은 불변 서버 imported_at 마이크로초 + 외부키60비트해시의34자리 numeric 문자열. 원문created_at는 미사용. imported_at NULL/키NULL/충돌은 오류로 기준보존. 수신 INSERT는 imported_at DEFAULT NOW(), 기존 수정은 order_parsed만 변경함을 확인. 모든실행에서 같은수신시각도 키해시로 분리하며 JSON 문자열로 안전정수경계 보존. 해시단독 순번의 잦은전수조회 방지 목적. 운영 imported_at 전체값은 후속반영 전 미검증.
+## 2026-12-16 21시 대화 원본 커서 운영 실검증 완료
+검색어: PR195, PR196, 446eb6c, imported_at, 34자리, 28882, g13
+1. 작업 위치: mindmap-viewer / codex/conv-archive-stable-intake / conv-origin-cursor worktree / PR196 squash446eb6c. 연결 목표 g13 / 학습 반영 있음.
+2. 완료된 것: 후속196/ERP2514 양쪽최종검사통과 뒤 승인순서 원본→운영GET→웹게이트→웹반영완료. 실제DB 읽기전용on 확인, imported_at 실제timestamptz, 선택8방28882 전체ID와cursor 수신28882 일치·누락0·중복0·NULL/충돌0. 초기메타페이지최대541ms, 전체비교31.3초(연결/검증포함).
+3. 남은 할 일: 미선택2619건 외부키·숫자ID없는과거자료는 별도보류. 원본수정·DB보정·직원명령·대규모확장 금지 유지. 안정키있는59412건, 전체62031건의 기존legacyGET은정상200. 미지원방추가시그방경고, 다른방계속수신/커서기록.
+4. 검증 상태: Node18/20/22·attribution PASS, source35/35·PStackPASS. 운영primary31방18640·archive8방28883 커서GET전부정상, 기본대상도31방포함. 새앱 실제39원본47523레코드 ID영수증일치, 단절재연결 자동복구완료. source195 초기양쪽검사대기전반영순서오류는기록했고 후속196/ERP는최종승인순서준수.
+5. 주의/잠금: 원문·외부키원문·자격값 출력/파일저장0, 운영읽기만. 최종증거 C:/Users/USER/Documents/nenova-conv-recovery-proof-20261216/final. 인계만 작업브랜치에보존하여 원본main 문서수정만으로 재시작시키지 않음.
+- 화면: 화면 없음 — 계산·자료·점검
+- 대신하는 업무: 수입부 · 실시간 대화 관제 · 방별 새 글 확인 단계
+- 없애려는 것: 대화방 글 누락 여부 반복 대조
+- 종류: 직원이 쓰다 걸린 것 고침
+- 누가 언제 여나: 대표님·수입부 앱이 새 대화와 연결 복구 때 조회
+- 2주 뒤 셀 것: 복구건수·ID불일치·수동재확인횟수
