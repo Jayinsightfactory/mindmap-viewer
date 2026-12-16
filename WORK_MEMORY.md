@@ -2827,3 +2827,11 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 5. 주의/잠금: 해당 worktree 전용. 원문·인증정보 출력/저장 금지. source imported_at 및 원본 사실이 변경되면 읽기 키가 달라지므로 정정은 신규 사실로 처리해야 함. 연결 목표:g13 / 학습 반영:있음.
 검색어: intake-origin-recovery 2619 archive-intake-identity receiptVersion fail-closed g13
 업무 연결: 화면 없음 — 계산·자료·점검 / 영업지원 대화 수집 단계 / 대화 누락·재입력 제거 / 직원이 쓰다 걸린 것 고침 / 수집 주기마다 실행 / 2주 뒤 수신실패·대기·누락 건수.
+
+## 2026-12-16 원본197 운영 반영·읽기 확인 완료 (g13)
+1. 작업 위치: mindmap-viewer / codex/intake-origin-recovery / PR197 squash6126cc87c182957d3722877db8e0bce8bc17f5b4 / 작업트리 정리예정.
+2. 완료된 것: 원본197 Node18/20/22 각664개통과·Railway배포SUCCESS. 전체 무번호2619건 포함62031건 커서503→200. 구형조회/기존WhatsApp조회200 유지. 기존59412키변경0.
+3. 남은 할 일: 수집기 운영PC 적용은 제외. 실제기준 PR151(base운영백업) 초안·로컬149/69통과, 자동검사는결제한도로실행전거부. 공급자원본전수성·초기범위 등은그문서의미검증경계.
+4. 검증 상태: 전체ID62031·무번호2619전수페이지대조 누락0·중복0. 운영웹2522배포SUCCESS, 실제무번호방284건중웹100건 원본계산ID100/100일치·오류0. 원문/토큰출력저장0, 운영원장쓰기0.
+5. 주의/잠금: 증거 C:/Users/USER/Documents/nenova-intake-recovery-proof-20261216 보존. 이전 설치본/직원앱 배포없음. 연결목표:g13 / 학습반영:있음.
+검색어: source197 6126cc87 2619 62031 web2522 intake-live-protocol g13
