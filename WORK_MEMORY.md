@@ -2816,3 +2816,5 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 종류: 직원이 쓰다 걸린 것 고침
 - 누가 언제 여나: 대표님·수입부 앱이 새 대화와 연결 복구 때 조회
 - 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수
+
+- 후속 계약 확정: archive 순번은 불변 서버 imported_at 마이크로초 + 외부키60비트해시의34자리 numeric 문자열. 원문created_at는 미사용. imported_at NULL/키NULL/충돌은 오류로 기준보존. 수신 INSERT는 imported_at DEFAULT NOW(), 기존 수정은 order_parsed만 변경함을 확인. 모든실행에서 같은수신시각도 키해시로 분리하며 JSON 문자열로 안전정수경계 보존. 해시단독 순번의 잦은전수조회 방지 목적. 운영 imported_at 전체값은 후속반영 전 미검증.
