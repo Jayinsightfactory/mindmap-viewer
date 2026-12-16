@@ -193,9 +193,10 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       let imported = 0;
       let skipped = 0;
       const rejected = {};
-      for (const msg of body.messages) {
+      const receipts = [];
+      for (const [index, msg] of body.messages.entries()) {
         const n = normalize(msg, channel);
-        if (n.error) { skipped++; rejected[n.error] = (rejected[n.error] || 0) + 1; continue; }
+        if (n.error) { skipped++; rejected[n.error] = (rejected[n.error] || 0) + 1; receipts.push({ index, status: 'rejected', reason: n.error }); continue; }
         try {
           const result = await db.query(
             `INSERT INTO messenger_messages
@@ -207,13 +208,17 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
           );
           if (result && result.rowCount > 0) imported++;
           else skipped++;
+          receipts.push({ index, status: 'stored' });
         } catch (rowErr) {
-          console.error('[MessengerIntake] import row error:', rowErr.message);
+          console.error('[MessengerIntake] import row error:', rowErr.code || 'database-error');
           skipped++;
           rejected['db-error'] = (rejected['db-error'] || 0) + 1;
+          receipts.push({ index, status: 'retry', reason: 'db-error' });
         }
       }
-      res.json({ ok: true, channel, imported, skipped, rejected, total: body.messages.length });
+      const failed = receipts.some(item => item.status !== 'stored');
+      res.status(failed ? (rejected['db-error'] ? 503 : 422) : 200)
+        .json({ ok: !failed, receiptVersion: 1, receipts, channel, imported, skipped, rejected, total: body.messages.length });
     } catch (err) {
       console.error('[MessengerIntake] import error:', err.message);
       res.status(500).json({ error: 'Internal server error' });

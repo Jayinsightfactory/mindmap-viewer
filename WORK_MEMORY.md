@@ -2818,3 +2818,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수
 
 - 후속 계약 확정: archive 순번은 불변 서버 imported_at 마이크로초 + 외부키60비트해시의34자리 numeric 문자열. 원문created_at는 미사용. imported_at NULL/키NULL/충돌은 오류로 기준보존. 수신 INSERT는 imported_at DEFAULT NOW(), 기존 수정은 order_parsed만 변경함을 확인. 모든실행에서 같은수신시각도 키해시로 분리하며 JSON 문자열로 안전정수경계 보존. 해시단독 순번의 잦은전수조회 방지 목적. 운영 imported_at 전체값은 후속반영 전 미검증.
+
+## 2026-12-16 메신저 수집 수신확인·무번호 보관 대조 (g13)
+1. 작업 위치: mindmap-viewer / codex/intake-origin-recovery / C:/Users/USER/.codex/worktrees/intake-origin-recovery/mindmap-viewer / 초안 PR 준비.
+2. 완료된 것: import 실패는 422/503 및 행별 영수증; 구형 수집기 2xx 오판 차단. 보관 무번호 행은 불변 사실+동일행 발생순번의 읽기 계산 키 사용, 기존 키 보존. DB 보정 없음.
+3. 남은 할 일: 수집기·웹 초안 PR 검사, 운영 실제 생성기 코드 확인. 머지·배포는 이번 승인 범위 밖.
+4. 검증 상태: 서버 단위37개 통과. 운영 읽기전용 전체62031/무번호2619 ID 전수 페이지 대조 누락0·중복0, 기존59412 키변경0. 전체63페이지85.76초, 무번호14페이지8.47초. 로컬 PG1006건 동일시각·완전중복·물리재배치·시차변경 통과. 운영 배포 미검증.
+5. 주의/잠금: 해당 worktree 전용. 원문·인증정보 출력/저장 금지. source imported_at 및 원본 사실이 변경되면 읽기 키가 달라지므로 정정은 신규 사실로 처리해야 함. 연결 목표:g13 / 학습 반영:있음.
+검색어: intake-origin-recovery 2619 archive-intake-identity receiptVersion fail-closed g13
+업무 연결: 화면 없음 — 계산·자료·점검 / 영업지원 대화 수집 단계 / 대화 누락·재입력 제거 / 직원이 쓰다 걸린 것 고침 / 수집 주기마다 실행 / 2주 뒤 수신실패·대기·누락 건수.
