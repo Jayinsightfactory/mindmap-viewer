@@ -1,0 +1,20 @@
+'use strict';
+const { readCursor } = require('../../lib/intake-read-cursor');
+describe('read-only intake ID cursor', () => {
+  const run = (query, db) => readCursor({ db, table: 'messenger_messages', columns: 'id, chatroom, message', conditions: ['channel = $1', 'chatroom = $2'], params: ['whatsapp', 'fixture'], query });
+  test('legacy calls retain their original contract', async () => {
+    const db = { query: jest.fn() }; expect(await run({}, db)).toBeNull(); expect(db.query).not.toHaveBeenCalled();
+  });
+  test('one statement fixes snapshot, stable ID order and parameterized scope', async () => {
+    const db = { query: jest.fn(async () => ({ rows: [{ total: '2', source_total: '2309', latest_intake_id: '9007199254740993', high_water_id: '9007199254740992', prefix_count: '2307', messages: [{ id: '9007199254740991' }, { id: '9007199254740992' }] }] })) };
+    const data = await run({ afterId: '9007199254740990', upToId: '9007199254740992', limit: '200' }, db);
+    expect(db.query).toHaveBeenCalledTimes(1); const [sql, params] = db.query.mock.calls[0];
+    expect(params).toEqual(['whatsapp','fixture','9007199254740990','9007199254740992']);
+    expect(sql).toMatch(/ORDER BY id ASC/); expect(sql).toMatch(/prefix_count/); expect(sql).toMatch(/high_water_id/);
+    expect(sql).not.toMatch(/\b(?:INSERT|UPDATE|DELETE|ALTER|CREATE)\b/);
+    expect(data.highWaterId).toBe('9007199254740992'); expect(data.prefixCount).toBe(2307); expect(data.total).toBe(2);
+  });
+  test.each(['-1','1 OR 1=1','1.5','9223372036854775808'])('rejects invalid ID %s before SQL', async afterId => {
+    const db = { query: jest.fn() }; await expect(run({ afterId }, db)).rejects.toMatchObject({ status: 400 }); expect(db.query).not.toHaveBeenCalled();
+  });
+});

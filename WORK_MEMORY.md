@@ -2790,3 +2790,16 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: 사장님 승인 뒤 18:20 이후 합치기 → 다음 날 아침 `guardian_scripts_synced`·`guardian-loop-reload` PC 수, 아침 자가 재설치 0건, session0 0건, 첫 수집 시각 확인. 2주 뒤 셀 것: 아침 자가 재설치 건수, 세션 0 보고 건수, 아침 첫 수집까지 분
 4. 검증 상태: 신규 17/17 PASS(PS 5.1 실행 판정표 4종 + 아침 순서 재현 2종 포함), 관련 묶음(session0·ps1-encoding·boot-diag) PASS, 전체 jest 645건 중 643 PASS(실패 2건 private-ready-and-backup-guard 시간 초과는 origin/main 에서도 동일), pstack-verify PASS. 잠금 재현 전→후 실측. 미검증: 실제 직원 PC 아침 동작, NSSM Exit 뒤 재시작 시간, Limited 작업의 System 로그 읽기, personal-agent 단일 실행 잠금(wmic 명령줄)의 같은 구멍(미수정)
 5. 주의/잠금: 직원 PC 명령 0건·서버 설정·DB 쓰기 0건. 새 start-daemon.ps1 은 다음 로그온·재부팅부터 적용(돌던 반복기 안 내림). NSSM 루프는 PC 마다 1회 재기동. 연결 목표: 직원 업무데이터 수집 안정화(g## 연결 미확인) / 학습 반영: 없음
+## 2026-12-16 대화 원본 읽기 커서 계약 (초안)
+검색어: intakeCursorVersion, afterId, highWaterId, prefixCount, 대화 누락 복구, g13
+1. 작업 위치: mindmap-viewer / codex/conv-intake-cursor-v1 / C:/Users/USER/.codex/worktrees/conv-origin-cursor/mindmap-viewer / PR 생성 전. 연결 목표 g13 / 학습 반영 없음.
+2. 완료된 것: messenger·kakao GET messages에 선택적 숫자 저장ID 커서, 단일 SQL 스냅샷·고정상한·prefixCount 추가. 기존 응답 유지. kakao 동일시각 ID 정렬 보완. 방 목록에 최신 저장ID·KST 오늘 건수 추가. DB 쓰기·스키마 변경 없음.
+3. 남은 할 일: 자동검사·ERP 하위 앱 통합 최종시험 후 원본 서버 먼저 승인된 순서로 배포·읽기 검증. 직원 앱 배포 제외.
+4. 검증 상태: 기존 수신/조회와 신규 SQL 계약 34/34 통과, 구문 검사 통과. 실제 운영 DB SQL 실행 미검증. ERP 로컬 HTTP로 늦은 낮은ID 재조회·중복방지 검증. 원본 SERIAL 순서만 믿지 않고 prefix 건수 변경시 하위 앱이 접수ID 영수증으로 재대조.
+5. 주의/잠금: 운영 PC 매크로·직원 명령·메시지 발송·원장 쓰기 없음. 원본 삭제·저장 전 유실 복구 보장은 불가. 대상 routes/messenger-intake.js, routes/kakao-decrypt.js, lib/intake-read-cursor.js.
+- 화면: 화면 없음 — 계산·자료·점검
+- 대신하는 업무: 수입부 · 실시간 대화 관제 · 방별 새 글 확인 단계
+- 없애려는 것: 대화방 글 누락 여부 반복 대조
+- 종류: 직원이 쓰다 걸린 것 고침
+- 누가 언제 여나: 대표님·수입부 앱이 새 대화와 연결 복구 때 조회
+- 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수

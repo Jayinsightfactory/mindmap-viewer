@@ -1,4 +1,5 @@
 'use strict';
+const { readCursor } = require('../lib/intake-read-cursor');
 /**
  * kakao-decrypt.js — 카카오톡 채팅 복호화 + 메시지 분석
  *
@@ -1132,13 +1133,18 @@ function createKakaoDecryptRouter({
       const queryLimit = Math.min(parseInt(limit) || 100, 1000);
       const queryOffset = parseInt(offset) || 0;
 
+      res.set('Cache-Control', 'no-store');
+      const cursor = await readCursor({ db, table: 'kakao_messages',
+        columns: 'id, external_message_id, chat_id, chatroom, user_id, sender, message, message_type, source, created_at, timestamp_approximate, order_parsed, order_parsed_at, order_parser_version',
+        conditions, params, query: req.query });
+      if (cursor) return res.json(cursor);
       const countRes = await db.query(`SELECT COUNT(*) as total FROM kakao_messages ${where}`, params);
       const total = parseInt(countRes.rows[0].total);
 
       const dataRes = await db.query(
         `SELECT id, external_message_id, chat_id, chatroom, user_id, sender, message, message_type, source, created_at, timestamp_approximate, order_parsed, order_parsed_at, order_parser_version
          FROM kakao_messages ${where}
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT ${queryLimit} OFFSET ${queryOffset}`,
         params
       );
@@ -1151,6 +1157,7 @@ function createKakaoDecryptRouter({
         messages: dataRes.rows,
       });
     } catch (err) {
+      if (err.status === 400) return res.status(400).json({ error: err.message });
       console.error('[KakaoDecrypt] messages error:', err.message);
       res.status(500).json({ error: err.message });
     }
@@ -1172,7 +1179,9 @@ function createKakaoDecryptRouter({
           COUNT(DISTINCT sender) as sender_count,
           COUNT(DISTINCT user_id) as user_count,
           MIN(created_at) as first_message,
-          MAX(created_at) as last_message
+          MAX(created_at) as last_message,
+          MAX(id)::text as latest_intake_id,
+          COUNT(*) FILTER (WHERE created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul')) as today_count
         FROM kakao_messages
         GROUP BY chatroom
         ORDER BY message_count DESC
@@ -1182,6 +1191,7 @@ function createKakaoDecryptRouter({
         ok: true,
         count: result.rows.length,
         chatrooms: result.rows,
+        intakeCursorVersion: 1,
       });
     } catch (err) {
       console.error('[KakaoDecrypt] chatrooms error:', err.message);
