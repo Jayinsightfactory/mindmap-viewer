@@ -352,6 +352,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       res.json({ ok: true, total: parseInt((count.rows[0] || {}).total, 10) || 0, limit: queryLimit, offset: queryOffset, messages: data.rows });
     } catch (err) {
       if (err.status === 400) return res.status(400).json({ error: err.message });
+      if (err.code === 'SOURCE_ID_UNSUPPORTED') return res.status(503).json({ error: err.message, code: err.code });
       console.error('[MessengerIntake] messages error:', err.message);
       res.status(500).json({ error: 'Internal server error' });
     }

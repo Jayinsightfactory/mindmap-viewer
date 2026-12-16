@@ -2803,3 +2803,18 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 - 종류: 직원이 쓰다 걸린 것 고침
 - 누가 언제 여나: 대표님·수입부 앱이 새 대화와 연결 복구 때 조회
 - 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수
+## 2026-12-16 카톡 보관 안정 조회ID 보완 (후속 초안)
+검색어: archive null id, external_message_id, intake_id, SOURCE_ID_UNSUPPORTED, g13
+1. 작업 위치: mindmap-viewer / codex/conv-archive-stable-intake / C:/Users/USER/.codex/worktrees/conv-origin-cursor/mindmap-viewer / 후속 PR 준비. 연결 목표 g13 / 학습 반영 없음.
+2. 완료된 것: 운영 GET에서 archive62029건의 id null 확인. 기존 id는 보존하고 external_message_id의 결정적 60비트 해시를 intake_id 문자열로 제공. DB 보정·쓰기 없음. 선택방 범위 NULL/충돌 검사·문자열 JSON 직렬화로 안전정수 한계 보완.
+3. 남은 할 일: ERP와 원본 양쪽 최종 자동검사 통과를 확인해 보고한 뒤 후속 반영 대기. 배포 뒤 실제 archive 선택방 ID 대조·응답시간 검증 전까지 미검증.
+4. 검증 상태: 기존 조회·수신 및 신규 커서/NULL·충돌 차단 시험, 구문 검사. 이전 원본195은 자체검사 통과 후 ERP 진행 중 먼저 반영하여 승인 순서를 어김. ERP 반영은 중단 상태. 운영20:06:46 GET 정상복귀, primary189방·cursor·legacy 조회 확인.
+5. 주의/잠금: 실제 원문·외부키 원문은 출력/파일보관하지 않음. 해시 충돌은 완료로 숨기지 않고 차단. 같은총량/최댓값 변경 없는 삽입은 하위 앱5분 방별 전수대조로 발견, 이미 원본삭제된 글은 복원 보장 불가.
+- 화면: 화면 없음 — 계산·자료·점검
+- 대신하는 업무: 수입부 · 실시간 대화 관제 · 방별 새 글 확인 단계
+- 없애려는 것: 대화방 글 누락 여부 반복 대조
+- 종류: 직원이 쓰다 걸린 것 고침
+- 누가 언제 여나: 대표님·수입부 앱이 새 대화와 연결 복구 때 조회
+- 2주 뒤 셀 것: 복구 건수·ID 불일치·수동 재확인 횟수
+
+- 후속 계약 확정: archive 순번은 불변 서버 imported_at 마이크로초 + 외부키60비트해시의34자리 numeric 문자열. 원문created_at는 미사용. imported_at NULL/키NULL/충돌은 오류로 기준보존. 수신 INSERT는 imported_at DEFAULT NOW(), 기존 수정은 order_parsed만 변경함을 확인. 모든실행에서 같은수신시각도 키해시로 분리하며 JSON 문자열로 안전정수경계 보존. 해시단독 순번의 잦은전수조회 방지 목적. 운영 imported_at 전체값은 후속반영 전 미검증.
