@@ -1,4 +1,5 @@
 'use strict';
+const { readCursor } = require('../lib/intake-read-cursor');
 /**
  * routes/messenger-intake.js — 해외 메신저(위챗·왓츠앱) 대화방 글 수신 (2026-11-23 사장님 지시, g01·g03)
  *
@@ -335,6 +336,10 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       const queryLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 1000);
       const queryOffset = Math.max(parseInt(offset, 10) || 0, 0);
 
+      const cursor = await readCursor({ db, table: 'messenger_messages',
+        columns: 'id, channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type, attachment_name, media_sha256, collector AS source, created_at, timestamp_approximate, subject, meta',
+        conditions, params, query: req.query });
+      if (cursor) return res.json(cursor);
       const count = await db.query(`SELECT COUNT(*) AS total FROM messenger_messages ${where}`, params);
       const data = await db.query(
         `SELECT id, channel, external_message_id, chat_id, chatroom, sender, direction, message, message_type,
@@ -346,6 +351,7 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       );
       res.json({ ok: true, total: parseInt((count.rows[0] || {}).total, 10) || 0, limit: queryLimit, offset: queryOffset, messages: data.rows });
     } catch (err) {
+      if (err.status === 400) return res.status(400).json({ error: err.message });
       console.error('[MessengerIntake] messages error:', err.message);
       res.status(500).json({ error: 'Internal server error' });
     }
@@ -374,12 +380,12 @@ function createMessengerIntakeRouter({ getDb, importTokenSha256 = IMPORT_TOKEN_S
       await ensureTables(db);
       const result = await db.query(`
         SELECT channel, chatroom, COUNT(*) AS message_count, COUNT(DISTINCT sender) AS sender_count,
-               MIN(created_at) AS first_message, MAX(created_at) AS last_message, MAX(imported_at) AS last_imported
+               MIN(created_at) AS first_message, MAX(created_at) AS last_message, MAX(imported_at) AS last_imported, MAX(id)::text AS latest_intake_id, COUNT(*) FILTER (WHERE created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul')) AS today_count
         FROM messenger_messages
         GROUP BY channel, chatroom
         ORDER BY MAX(created_at) DESC
       `);
-      res.json({ ok: true, count: result.rows.length, rooms: result.rows });
+      res.json({ ok: true, intakeCursorVersion: 1, count: result.rows.length, rooms: result.rows });
     } catch (err) {
       console.error('[MessengerIntake] rooms error:', err.message);
       res.status(500).json({ error: 'Internal server error' });
