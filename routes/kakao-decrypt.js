@@ -14,6 +14,7 @@ const { readCursor, ARCHIVE_ID, archiveReadSource } = require('../lib/intake-rea
  * 엔드포인트:
  *   POST /api/kakao/decrypt    — 암호화된 메시지 배치 복호화
  *   POST /api/kakao/import     — 복호화된 메시지 DB 저장
+ *   POST /api/kakao/bot-state  — 운영 PC 봇 처리 상태 요약 저장(본문 없음, import 토큰)
  *   GET  /api/kakao/messages   — 메시지 조회 (필터: chatroom, userId, dateRange, keyword)
  *   GET  /api/kakao/nenova-import-schedule-feed — 수입 도착 공지방 3개 고정 읽기(토큰 필요)
  *   GET  /api/kakao/chatrooms  — 채팅방 목록 + 메시지 수
@@ -88,6 +89,7 @@ function createKakaoDecryptRouter({
 }) {
   const router = express.Router();
   const _ensuredDbs = new WeakSet();
+  const _ensuredReportDbs = new WeakSet();
   const scheduleRoomCache = new Map();
   const scheduleRoomInFlight = new Map();
   const scheduleFeedCache = new Map();
@@ -237,6 +239,18 @@ function createKakaoDecryptRouter({
       CREATE INDEX IF NOT EXISTS idx_kakao_messages_chatroom_created_at ON kakao_messages(chatroom, created_at DESC)
     `);
     _ensuredDbs.add(db);
+  }
+
+  async function _ensureReportTable(db) {
+    if (!db || typeof db.query !== 'function') return;
+    if (_ensuredReportDbs.has(db)) return;
+    await db.query(`CREATE TABLE IF NOT EXISTS orbit_ops_report (
+      id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      kind TEXT NOT NULL DEFAULT 'ops', source TEXT DEFAULT 'cli-agent', report JSONB NOT NULL )`);
+    try {
+      await db.query(`ALTER TABLE orbit_ops_report ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'WS-NENOVA-2026'`);
+    } catch {}
+    _ensuredReportDbs.add(db);
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -439,6 +453,50 @@ function createKakaoDecryptRouter({
         .json({ ok: !failed, receiptVersion: 1, receipts, imported, skipped, total: messages.length });
     } catch (err) {
       console.error('[KakaoDecrypt] import error:', err.message);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════
+  // POST /api/kakao/bot-state — 운영 PC 봇 처리 상태 요약 저장
+  // ═══════════════════════════════════════════════════════════════
+  router.post('/bot-state', requireImportToken, async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db?.query) return res.status(503).json({ error: 'DB not available' });
+
+      const { state, machine } = req.body || {};
+      if (!state || typeof state !== 'object' || Array.isArray(state)) {
+        return res.status(400).json({ error: 'state object required' });
+      }
+
+      const serialized = JSON.stringify(state);
+      if (serialized.length > 512 * 1024) {
+        return res.status(413).json({ error: 'state too large' });
+      }
+
+      const safeMachine = (typeof machine === 'string'
+        ? machine.trim().replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)
+        : '') || 'unknown';
+
+      const workspaceId = 'WS-NENOVA-2026';
+      const kind = 'kakao-bot-state';
+
+      await _ensureReportTable(db);
+      await db.query(
+        `INSERT INTO orbit_ops_report (workspace_id, kind, source, report) VALUES ($1,$2,$3,$4)`,
+        [workspaceId, kind, `nenovakakao:${safeMachine}`, serialized]
+      );
+      try {
+        await db.query(
+          `DELETE FROM orbit_ops_report WHERE workspace_id=$1 AND kind=$2 AND ts < NOW() - INTERVAL '7 days'`,
+          [workspaceId, kind]
+        );
+      } catch {}
+
+      res.json({ ok: true, kind });
+    } catch (err) {
+      console.error('[KakaoDecrypt] bot-state error:', err.message);
       res.status(500).json({ error: err.message });
     }
   });
