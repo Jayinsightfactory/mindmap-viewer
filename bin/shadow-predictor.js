@@ -101,6 +101,11 @@ const JUDGE = (process.env.SHADOW_JUDGE || 'image').toLowerCase();
 const MIN_PREFIX = parseInt(process.env.SHADOW_MIN_PREFIX) || 3;
 const SEEN_FILE = path.join(os.homedir(), '.orbit', 'shadow-scored.json');
 function loadSeen() { try { return new Set(JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8'))); } catch { return new Set(); } }
+// [2026-12-10] 연속 실패 지점은 며칠 제외 — 같은 실패 건이 매일 배치 30칸을 차지해 적재가 줄었다(12-03~10 합 24건).
+const FAIL_FILE = path.join(os.homedir(), '.orbit', 'shadow-failed.json');
+const FAIL_MAX = 2, FAIL_COOLDOWN_MS = 3 * 86400e3;
+function loadFails() { try { return JSON.parse(fs.readFileSync(FAIL_FILE, 'utf8')); } catch { return {}; } }
+function saveFails(o) { try { fs.writeFileSync(FAIL_FILE, JSON.stringify(o)); } catch {} }
 function saveSeen(set) { try { fs.mkdirSync(path.dirname(SEEN_FILE), { recursive: true }); fs.writeFileSync(SEEN_FILE, JSON.stringify([...set].slice(-5000))); } catch {} }
 const MAX_GAP = parseInt(process.env.SHADOW_MAX_GAP_SEC) || 600; // 다음 스텝이 10분 넘게 뒤면 '바로 다음'이 아니라 예측점에서 제외
 function downloadImage(urlPath, file) {
@@ -211,7 +216,7 @@ async function runBatch() {
   try { const q = await require('../src/quota-guard').checkQuota(30); if (q.pause) { console.log('[shadow][quota]', q.reason); return 0; } } catch {}
   // 예측점 수집(직원별 리치세션의 cut 지점)
   const points = [];
-  const seen = loadSeen(); let skippedSeen = 0; let failedUsers = 0;
+  const seen = loadSeen(); const fails = loadFails(); let skippedSeen = 0; let failedUsers = 0;
   for (const uid of USERIDS) {
     const who = NAME[uid] || uid;
     // 40s 타임아웃 null 이면 그 직원이 조용히 0건이 됐다(실측 11-02: 설연주·박성수 동시 누락) → 2회 재시도 + 로그
@@ -225,6 +230,7 @@ async function runBatch() {
       [...Array(N).keys()].filter(c => c >= MIN_PREFIX && c < N && (s.steps[c].gapSec == null || s.steps[c].gapSec <= MAX_GAP)).slice(-CUTS_PER_SESSION).forEach(c => {
         const seenKey = `${uid}|${s.steps[c].t || ''}|${s.steps[c].screen || ''}`;
         if (seen.has(seenKey)) { skippedSeen++; return; }
+        const fl = fails[seenKey]; if (fl && fl.n >= FAIL_MAX && Date.now() - fl.at < FAIL_COOLDOWN_MS) { skippedSeen++; return; }
         points.push({ seenKey, who, sessionKey: `${who}-s${si}@${String((s.steps[0] && s.steps[0].t) || "").slice(0, 16)}`, cutIdx: c, prefix: s.steps.slice(0, c).map(minStep), actual: minStep(s.steps[c]), thumb: s.steps[c].thumbnailUrl || null,
           winFrom: s.steps[c - 1].t ? new Date(Date.parse(s.steps[c - 1].t) - 10 * 60e3).toISOString() : null, winTo: s.steps[c].t || null });
       });
@@ -254,7 +260,8 @@ async function runBatch() {
       if (ok) { seen.add(p.seenKey); saveSeen(seen); }
       console.log(`  ${p.who} ${p.sessionKey}#${p.cutIdx} [${r.category}] overall ${Number(r.overall).toFixed(2)} → 적재 ${ok}`);
     } else {
-      console.log(`  ${p.who} ${p.sessionKey}#${p.cutIdx} — 예측/채점 실패(스킵)`);
+      const f0 = fails[p.seenKey] || { n: 0 }; fails[p.seenKey] = { n: f0.n + 1, at: Date.now() }; saveFails(fails);
+      console.log(`  ${p.who} ${p.sessionKey}#${p.cutIdx} — 예측/채점 실패(스킵) ${fails[p.seenKey].n}회${p.thumb ? '' : ' (캡처 없음)'}`);
     }
     await new Promise(r2 => setTimeout(r2, 1500));
   }
