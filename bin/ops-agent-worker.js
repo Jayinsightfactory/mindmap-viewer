@@ -28,7 +28,7 @@ const ONCE = process.argv.includes('--once');
 // 사용량 절약: 모델 미지정=구독 기본(Opus)이라 워커별로 고정. ORBIT_CLI_MODEL로 일괄 변경 가능
 const CLI_MODEL = process.env.ORBIT_CLI_MODEL || 'sonnet';
 const CLAUDE_CLI = (() => {
-  try { return execSync(process.platform === 'win32' ? 'where claude' : 'which claude', { timeout: 3000 }).toString().trim().split('\n')[0]; }
+  try { return execSync(process.platform === 'win32' ? 'where claude' : 'which claude', { timeout: 3000, windowsHide: true }).toString().trim().split('\n')[0]; }
   catch { return null; }
 })();
 

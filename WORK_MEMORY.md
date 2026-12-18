@@ -2827,3 +2827,12 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 5. 주의/잠금: 해당 worktree 전용. 원문·인증정보 출력/저장 금지. source imported_at 및 원본 사실이 변경되면 읽기 키가 달라지므로 정정은 신규 사실로 처리해야 함. 연결 목표:g13 / 학습 반영:있음.
 검색어: intake-origin-recovery 2619 archive-intake-identity receiptVersion fail-closed g13
 업무 연결: 화면 없음 — 계산·자료·점검 / 영업지원 대화 수집 단계 / 대화 누락·재입력 제거 / 직원이 쓰다 걸린 것 고침 / 수집 주기마다 실행 / 2주 뒤 수신실패·대기·누락 건수.
+
+## 2026-12-18 Windows 콘솔창 팝업(conhost 깜빡임) 근본 차단 — `child_process` 호출부 `windowsHide: true` 누락 일괄 패치
+- 요약: `bin/vision-worker.js`, `bin/kakao-intel-worker.js`, `bin/ops-agent-worker.js`, `daemon/personal-agent.js`, `src/keylogger.js`, `src/system-monitor.js`, `src/vision-analyzer.js`, `src/model-trainer.js` 내 `exec`/`execSync`/`execFile`/`spawn` 호출 중 `windowsHide: true`가 누락된 23건에 `windowsHide: true`를 추가했다(콜백 인자 위치·기존 옵션 유지).
+- 검색어: windowsHide conhost 콘솔창 깜빡임 팝업 child_process exec execSync execFile spawn vision-worker kakao-intel-worker ops-agent-worker personal-agent keylogger system-monitor vision-analyzer model-trainer
+1. 작업 위치: `mindmap-viewer` / `fix/windows-hide-console-popups` / `C:\Users\USER\mw-agy-windows-hide`
+2. 완료된 것: 8개 파일(`bin/vision-worker.js`, `bin/kakao-intel-worker.js`, `bin/ops-agent-worker.js`, `daemon/personal-agent.js`, `src/keylogger.js`, `src/system-monitor.js`, `src/vision-analyzer.js`, `src/model-trainer.js`) `windowsHide: true` 누락 호출 23건 보강
+3. 남은 할 일: PR 생성 → CI 통과 → squash 머지 → worktree 정리 및 `sync-nenova-hq.js` 관제 동기화
+4. 검증 상태: 수정 8개 파일 `node --check` 8/8 PASS, `jest` 전체 62/62 suites (693/693 tests) PASS, `pstack-verify.cjs` PASS(2/2). 미검증: 실직원 PC 배포 후 데몬 재기동 시 콘솔창 팝업 실측
+5. 주의/잠금: `C:\Users\USER\mindmap-viewer` 본 폴더 미수정(운영 데몬 충돌 방지), `setup/*.ps1`·`src/win-shell.js` 미수정. 연결 목표: g18 / 학습 반영: 없음

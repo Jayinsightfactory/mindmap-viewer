@@ -276,6 +276,7 @@ async function trainModel(events, onProgress) {
     try {
       proc = spawn('ollama', ['create', modelName, '-f', modelfile], {
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
       });
     } catch (err) {
       reject(new Error(`Ollama를 찾을 수 없습니다. 설치 여부를 확인하세요: ${err.message}`));
@@ -329,6 +330,7 @@ function listAvailableModels() {
     const out = execSync('ollama list', {
       encoding: 'utf8',
       timeout:  5000,
+      windowsHide: true,
     });
 
     const lines = out.split('\n').slice(1); // 헤더 제거
@@ -385,7 +387,7 @@ function deleteModel(modelName) {
     return { ok: false, error: 'orbit-* 모델만 삭제할 수 있습니다.' };
   }
   try {
-    execSync(`ollama rm ${modelName}`, { encoding: 'utf8', timeout: 10000 });
+    execSync(`ollama rm ${modelName}`, { encoding: 'utf8', timeout: 10000, windowsHide: true });
 
     // 삭제된 모델이 활성 모델이었다면 기본값으로 복원
     if (getActiveModel() === modelName) {
