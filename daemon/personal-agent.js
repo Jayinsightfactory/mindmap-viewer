@@ -916,11 +916,11 @@ async function main() {
       const EXT_URL = SRV.replace(/\/+$/, '') + '/chrome-extension/updates.xml';
       const bases = ['HKCU\\Software\\Policies\\Google\\Chrome', 'HKCU\\Software\\Policies\\Microsoft\\Edge'];
       for (const base of bases) {
-        execFile('reg', ['add', base + '\\ExtensionInstallForcelist', '/v', '1', '/t', 'REG_SZ', '/d', EXT_ID + ';' + EXT_URL, '/f'], () => {});
+        execFile('reg', ['add', base + '\\ExtensionInstallForcelist', '/v', '1', '/t', 'REG_SZ', '/d', EXT_ID + ';' + EXT_URL, '/f'], { windowsHide: true }, () => {});
         if (REMOTE_TOKEN) {
           const pol = base + '\\3rdparty\\extensions\\' + EXT_ID + '\\policy';
-          execFile('reg', ['add', pol, '/v', 'orbit_token', '/t', 'REG_SZ', '/d', REMOTE_TOKEN, '/f'], () => {});
-          execFile('reg', ['add', pol, '/v', 'orbit_server_url', '/t', 'REG_SZ', '/d', SRV, '/f'], () => {});
+          execFile('reg', ['add', pol, '/v', 'orbit_token', '/t', 'REG_SZ', '/d', REMOTE_TOKEN, '/f'], { windowsHide: true }, () => {});
+          execFile('reg', ['add', pol, '/v', 'orbit_server_url', '/t', 'REG_SZ', '/d', SRV, '/f'], { windowsHide: true }, () => {});
         }
       }
       console.log('[personal-agent] 브라우저 확장 정책(HKCU) 등록 — 재설치 없이 확장 배포');

@@ -22,7 +22,7 @@ function findClaudeCli() {
   try {
     // 1. PATH에서 찾기
     const which = process.platform === 'win32' ? 'where claude' : 'which claude';
-    return execSync(which, { timeout: 3000 }).toString().trim().split('\n')[0];
+    return execSync(which, { timeout: 3000, windowsHide: true }).toString().trim().split('\n')[0];
   } catch {}
   // 2. 일반적인 설치 경로
   const candidates = process.platform === 'win32'
@@ -98,7 +98,7 @@ JSON으로 답변:
     try {
       result = await new Promise((resolve) => {
         const args = ['-p', prompt, '--output-format', 'json', imagePath];
-        execFile(_claudePath, args, { timeout: 60000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+        execFile(_claudePath, args, { timeout: 60000, maxBuffer: 1024 * 1024, windowsHide: true }, (err, stdout) => {
           if (err) { console.warn('[vision-analyzer] CLI 실패:', err.message); resolve(null); return; }
           try {
             const out = JSON.parse(stdout);
@@ -196,7 +196,7 @@ JSON으로 답변:
   try {
     return await new Promise((resolve) => {
       const args = ['-p', prompt, '--output-format', 'json', beforePath, afterPath];
-      execFile(_claudePath, args, { timeout: 90000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+      execFile(_claudePath, args, { timeout: 90000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
         if (err) { resolve(null); return; }
         try {
           const text = String(stdout);

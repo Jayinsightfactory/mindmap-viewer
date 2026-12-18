@@ -160,7 +160,7 @@ class SystemMonitor extends EventEmitter {
           end tell
           return fApp & "|||" & fTitle
         `;
-        exec(`osascript -e '${script.replace(/\n/g, ' ')}'`, (err, stdout) => {
+        exec(`osascript -e '${script.replace(/\n/g, ' ')}'`, { windowsHide: true }, (err, stdout) => {
           if (err) return resolve({ app: '', title: '' });
           const [app, title] = stdout.trim().split('|||');
           resolve({ app: (app || '').trim(), title: (title || '').trim() });
@@ -183,14 +183,14 @@ class SystemMonitor extends EventEmitter {
           $proc = Get-Process -Id $pid -ErrorAction SilentlyContinue
           Write-Output ($proc.ProcessName + "|||" + $sb.ToString())
         `;
-        exec(`powershell -Command "${ps.replace(/"/g, '\\"')}"`, (err, stdout) => {
+        exec(`powershell -Command "${ps.replace(/"/g, '\\"')}"`, { windowsHide: true }, (err, stdout) => {
           if (err) return resolve({ app: '', title: '' });
           const [app, title] = stdout.trim().split('|||');
           resolve({ app: (app || '').trim(), title: (title || '').trim() });
         });
       } else {
         // Linux: xdotool (설치 필요)
-        exec('xdotool getactivewindow getwindowname', (err, stdout) => {
+        exec('xdotool getactivewindow getwindowname', { windowsHide: true }, (err, stdout) => {
           resolve({ app: '', title: (stdout || '').trim() });
         });
       }
@@ -232,7 +232,7 @@ class SystemMonitor extends EventEmitter {
       else if (this.platform === 'win32') cmd = 'powershell Get-Clipboard';
       else cmd = 'xclip -o -selection clipboard 2>/dev/null || xsel --clipboard --output 2>/dev/null';
 
-      exec(cmd, { maxBuffer: 128 * 1024 }, (err, stdout) => {
+      exec(cmd, { maxBuffer: 128 * 1024, windowsHide: true }, (err, stdout) => {
         resolve(err ? '' : (stdout || ''));
       });
     });

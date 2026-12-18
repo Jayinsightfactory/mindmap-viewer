@@ -42,7 +42,7 @@ const ORBIT_SERVER = process.env.ORBIT_SERVER_URL || 'https://mindmap-viewer-pro
 // Claude CLI 경로 감지
 const CLAUDE_CLI = (() => {
   try {
-    return execSync(process.platform === 'win32' ? 'where claude' : 'which claude', { timeout: 15000 })
+    return execSync(process.platform === 'win32' ? 'where claude' : 'which claude', { timeout: 15000, windowsHide: true })
       .toString().trim().split('\n')[0].trim();
   } catch {
     // 11/04: CPU 포화 시 'where' 3초 타임아웃 → CLI 없음 판정으로 워커·백필 기동 실패(0x1). 기본 설치 경로 폴백.
@@ -553,7 +553,7 @@ async function visionCli(base64, ctx, model) {
       const _m = model || process.env.VISION_CLI_MODEL;
       if (_m) _args.push('--model', _m);
       _child = execFile(CLAUDE_CLI, _args,
-        { timeout: 120000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        { timeout: 120000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
         if (err) {
           _gate.detectAuthFailure((err.message || '') + ' ' + String(stdout || '')); // 자격증명 이상이면 전 워커 병렬 1 강등
           console.warn(`  CLI 분석 실패: ${String(err.message || '').slice(0, 200)}`); _finish(null); return;
@@ -564,7 +564,7 @@ async function visionCli(base64, ctx, model) {
         console.warn('  CLI 분석 강제 마감: 150초 무응답 — 해당 호출의 프로세스 트리만 종료');
         try {
           if (_child && _child.pid) {
-            if (process.platform === 'win32') execFile('taskkill', ['/PID', String(_child.pid), '/T', '/F'], () => {});
+            if (process.platform === 'win32') execFile('taskkill', ['/PID', String(_child.pid), '/T', '/F'], { windowsHide: true }, () => {});
             else _child.kill('SIGKILL');
           }
         } catch {}
