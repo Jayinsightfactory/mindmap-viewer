@@ -53,7 +53,7 @@ function memoryStore() {
       return 1;
     },
     async createJob(job) {
-      const allowed = ['queued', 'awaiting_run', 'running'];
+      const allowed = ['queued', 'awaiting_run', 'awaiting_approval', 'needs_review', 'running'];
       const row = { ...job, status: allowed.includes(job.status) ? job.status : 'queued', requested_at: new Date().toISOString() };
       jobs.set(job.id, row);
       return { ...row };
@@ -62,8 +62,8 @@ function memoryStore() {
     async patchJob(id, patch = {}) {
       const job = jobs.get(id);
       if (!job) return null;
-      if (['queued', 'running', 'done', 'awaiting_approval', 'sent', 'failed', 'canceled'].includes(String(patch.status))) job.status = patch.status;
-      for (const key of ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested']) {
+      if (['queued', 'running', 'awaiting_run', 'done', 'awaiting_approval', 'needs_review', 'approved', 'applied', 'sent', 'failed', 'canceled'].includes(String(patch.status))) job.status = patch.status;
+      for (const key of ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'approved_at', 'approved_by', 'applied_at', 'canceled_at', 'bot', 'engine_mode']) {
         if (patch[key] !== undefined) job[key] = patch[key];
       }
       return { ...job };
@@ -347,6 +347,64 @@ describe('대화 전달 관제 공용 상태', () => {
     expect(view.body.job.progress.stage).toBe('preview');
   });
 
+  test('봇 처리안 — kind=bot·처리안·단계가 보관되고 awaiting_approval 이 done 으로 덮이지 않는다', async () => {
+    const proposal = {
+      action: 'order_add', confidence: 0.6, week: '52-2',
+      items: [{ name: '폴림니아', qty: 10, unit: '박스', action: '추가' }], needsCheck: [],
+    };
+    const steps = [
+      { key: 'collect', label: '글 모으기', state: 'done', at: null, detail: '글 1건' },
+      { key: 'read', label: '판독', state: 'done', at: null, detail: '규칙 판독 완료' },
+      { key: 'match', label: '전산 키 대조', state: 'pending', at: null, detail: '' },
+    ];
+    const progress = { total: 5, done: 2, percent: 40, stage: 'match', stage_label: '전산 키 대조', stopped_at: '', can_resume: false };
+    const created = await call(server, {
+      method: 'POST', path: '/api/conv-dispatch/jobs',
+      body: {
+        kind: 'bot', status: 'awaiting_approval', channel: 'kakao', room: '영업방',
+        source_message_id: 'm-20', instruction: '52-2 콜 카네이션 발주 추가',
+        target_channel: 'kakao', target_room: '영업방', approval_required: true,
+        bot: proposal, steps, progress, engine_mode: 'rules',
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.job.kind).toBe('bot');
+    expect(created.body.job.status).toBe('awaiting_approval');
+    expect(created.body.job.bot.action).toBe('order_add');
+    expect(created.body.job.engine_mode).toBe('rules');
+    expect(created.body.job.steps[1].state).toBe('done');
+    expect(created.body.job.progress.percent).toBe(40);
+
+    // 봇 처리안은 워커가 가져가지 않는다(queued 가 아니다).
+    expect((await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } })).body.job).toBe(null);
+
+    // 결과 기록으로 단계를 마저 채워도 awaiting_approval 이 done 으로 바뀌지 않고 처리안이 남는다.
+    const saved = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`,
+      body: { worker: 'bot', status: 'awaiting_approval', bot: { ...proposal, confidence: 0.7 }, steps, progress },
+    });
+    expect(saved.body.job.status).toBe('awaiting_approval');
+    expect(saved.body.job.bot.confidence).toBe(0.7);
+    expect(saved.body.job.steps.find((s) => s.key === 'collect').state).toBe('done');
+    expect(saved.body.job.progress.percent).toBe(40);
+
+    // 승인 → approved(승인 시각 보관), 반영 → applied.
+    const approved = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`,
+      body: { worker: 'bot', status: 'approved', approved_at: '2026-12-21T10:00:00.000Z', approved_by: 'owner', steps, progress },
+    });
+    expect(approved.body.job.status).toBe('approved');
+    expect(approved.body.job.approved_at).toBe('2026-12-21T10:00:00.000Z');
+    const applied = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`,
+      body: { worker: 'bot', status: 'applied', applied_at: '2026-12-21T10:01:00.000Z', steps, progress },
+    });
+    expect(applied.body.job.status).toBe('applied');
+    expect(applied.body.job.bot.action).toBe('order_add');
+    const listed = await call(server, { path: '/api/conv-dispatch/jobs?status=applied' });
+    expect(listed.body.jobs).toHaveLength(1);
+  });
+
   test('승인 대기 작업을 거절하면 취소되고, 승인 대기가 아니면 승인 주소는 409', async () => {
     const created = await call(server, {
       method: 'POST', path: '/api/conv-dispatch/jobs',
@@ -433,8 +491,8 @@ describe('대화 전달 관제 SQL 경로', () => {
     const calls = [];
     return {
       calls,
-      query: jest.fn(async (sql) => {
-        calls.push({ sql: String(sql).replace(/\s+/g, ' ').trim() });
+      query: jest.fn(async (sql, params) => {
+        calls.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
         if (/CREATE (TABLE|INDEX)/i.test(sql)) return { rows: [] };
         if (/FROM conv_dispatch_jobs WHERE status = 'queued'/i.test(sql)) return { rows: rows.next || [], rowCount: (rows.next || []).length };
         if (/FROM conv_dispatch_jobs WHERE id/.test(sql)) return { rows: rows.job ? [rows.job] : [] };
@@ -500,6 +558,30 @@ describe('대화 전달 관제 SQL 경로', () => {
     const patchSql = db.calls.map((c) => c.sql).reverse().find((s) => s.startsWith('UPDATE conv_dispatch_jobs SET'));
     expect(patchSql).toContain('payload = $');
     expect(patchSql).toContain('status = $');
+  });
+
+  test('결과 기록(finishJob)이 처리안·단계를 payload 칸에 이어 붙인다', async () => {
+    const row = {
+      id: 'bot_1', status: 'awaiting_approval', kind: 'bot', instruction: '발주 추가',
+      payload: JSON.stringify({ bot: { action: 'none' }, engine_mode: 'rules', steps: [{ key: 'collect', state: 'running' }] }),
+    };
+    const db = fakeDb({ job: row });
+    const store = createRouter.createStore(db);
+    await store.finishJob('bot_1', {
+      status: 'awaiting_approval',
+      bot: { action: 'order_add', confidence: 0.6 },
+      steps: [{ key: 'collect', state: 'done' }],
+      progress: { total: 5, done: 1, percent: 20 },
+      worker: 'bot',
+    });
+    const update = db.calls.find((c) => c.sql.startsWith('UPDATE conv_dispatch_jobs SET status'));
+    expect(update.sql).toContain('payload = COALESCE($9, payload)');
+    const savedPayload = JSON.parse(update.params[8]);
+    expect(savedPayload.bot.action).toBe('order_add');
+    expect(savedPayload.engine_mode).toBe('rules');
+    expect(savedPayload.steps[0].state).toBe('done');
+    expect(savedPayload.progress.percent).toBe(20);
+    expect(update.params[1]).toBe('awaiting_approval');
   });
 
   test('승인 대기 표시도 sent로 바꾸지 않고, 승인은 큐로 되돌린다', async () => {

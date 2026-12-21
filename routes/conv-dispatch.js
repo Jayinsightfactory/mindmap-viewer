@@ -33,13 +33,16 @@ const MAX_TEMPLATES = 40;
 const MAX_TRANS_BATCH = 200;
 const MAX_HISTORY_BATCH = 50;
 const STATE_KEYS = ['labels', 'watch', 'target_room', 'target_pinned'];
-const JOB_STATUS = ['queued', 'running', 'done', 'awaiting_approval', 'sent', 'failed', 'canceled'];
+const JOB_STATUS = ['queued', 'running', 'awaiting_run', 'done', 'awaiting_approval', 'needs_review', 'approved', 'applied', 'sent', 'failed', 'canceled'];
+// 봇 처리(analyze→approve→apply)가 결과 기록(/jobs/:id/result)으로 확정하는 상태.
+const JOB_RESULT_STATUS = ['done', 'failed', 'awaiting_approval', 'needs_review', 'approved', 'applied', 'canceled'];
 // 실행 작업(입고 업로드·도착원가·지출결의서)은 «큐에 바로 넣지 않는다» — 화면이 한 단계씩 부른다.
 // 그래서 처음 상태를 awaiting_run 으로 둘 수 있고, 워커는 queued 만 가져가므로 서로 엉키지 않는다.
-const JOB_CREATE_STATUS = ['queued', 'awaiting_run', 'running'];
-// 작업 기록에 함께 보관하는 «실행 상태» 조각들(단계·진행률·로그·승인).
+// 봇 처리안(kind='bot')도 워커가 가져가지 않는 awaiting_approval·needs_review 로 태어난다.
+const JOB_CREATE_STATUS = ['queued', 'awaiting_run', 'awaiting_approval', 'needs_review', 'running'];
+// 작업 기록에 함께 보관하는 «실행 상태» 조각들(단계·진행률·로그·승인·처리안).
 //   이 값이 없으면 웹과 MOYI 가 같은 진행률을 볼 수 없다(2026-12-15 실측: 큐에 늘 비어 있었다).
-const JOB_PAYLOAD_KEYS = ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'started_at', 'finished_at', 'approved_by'];
+const JOB_PAYLOAD_KEYS = ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'started_at', 'finished_at', 'approved_by', 'approved_at', 'applied_at', 'canceled_at', 'bot', 'engine_mode'];
 const PAYLOAD_MAX_TEXT = 60000;
 const CHANNELS = ['kakao', 'whatsapp', 'wechat', 'email', 'line'];
 
@@ -312,14 +315,23 @@ function createStore(db) {
 
     async finishJob(id, patch) {
       await ensureTables();
+      const current = await this.getJob(id);
+      if (!current) return null;
+      // 결과 기록에 함께 온 실행 상태 조각(처리안·단계·진행률·승인 시각)은 payload 칸에 이어 붙인다.
+      const merged = { ...(current.payload || {}) };
+      let payloadChanged = false;
+      for (const key of JOB_PAYLOAD_KEYS) {
+        if (patch[key] !== undefined) { merged[key] = patch[key]; payloadChanged = true; }
+      }
       const result = await db.query(
         `UPDATE conv_dispatch_jobs SET status = $2, result_sha256 = COALESCE($3, result_sha256),
            result_name = COALESCE($4, result_name), result_summary = COALESCE($5, result_summary),
            result_url = COALESCE($6, result_url), error = COALESCE($7, error),
-           finished_at = NOW(), worker = COALESCE($8, worker)
+           finished_at = NOW(), worker = COALESCE($8, worker),
+           payload = COALESCE($9, payload)
          WHERE id = $1 RETURNING *`,
         [id, patch.status, patch.result_sha256, patch.result_name, patch.result_summary,
-          patch.result_url, patch.error, patch.worker]
+          patch.result_url, patch.error, patch.worker, payloadChanged ? JSON_TEXT(merged) : null]
       );
       const row = result && result.rows && result.rows[0];
       return row ? mapJob(row) : null;
@@ -378,7 +390,7 @@ function mapJob(row) {
     target_room: row.target_room,
     auto_run: Boolean(row.auto_run),
     approval_required: Boolean(row.approval_required),
-    approved_at: row.approved_at || null,
+    approved_at: row.approved_at || payload.approved_at || null,
     send_only: Boolean(row.send_only),
     payload,
     result: row.result_sha256 || row.result_name || row.result_url
@@ -706,7 +718,8 @@ function createConvDispatchRouter({
       if (!targetRoom) return res.status(400).json({ error: 'target_room required' });
       const job = {
         id: `job_${crypto.randomBytes(8).toString('hex')}`,
-        kind: body.kind === 'send' ? 'send' : (body.kind === 'action' ? 'action' : 'file'),
+        // 봇 처리안(kind='bot')은 자기 종류 그대로 보관한다 — 'file' 로 바꾸면 화면의 「봇 처리」 창이 처리안을 못 찾는다.
+        kind: body.kind === 'send' ? 'send' : (body.kind === 'action' ? 'action' : (body.kind === 'bot' ? 'bot' : 'file')),
         // 실행 작업(kind='action')은 화면이 단계를 밀어 주므로 'awaiting_run' 으로 태어난다 — 워커가 가져가지 않는다.
         status: body.status,
         channel: CHANNELS.includes(String(body.channel)) ? String(body.channel) : 'kakao',
@@ -783,7 +796,9 @@ function createConvDispatchRouter({
   router.post('/jobs/:id/result', guard, async (req, res) => {
     try {
       const body = req.body || {};
-      const status = body.status === 'failed' ? 'failed' : 'done';
+      const requested = String(body.status || '');
+      // failed|done 만 받으면 봇 처리안의 awaiting_approval·approved·applied 가 모두 done 으로 덮여 사라진다.
+      const status = JOB_RESULT_STATUS.includes(requested) ? requested : 'done';
       const sha = clean(body.result_sha256, 64).toLowerCase();
       if (sha && !SHA256_HEX.test(sha)) return res.status(400).json({ error: 'bad result_sha256' });
       const patch = {
@@ -795,6 +810,8 @@ function createConvDispatchRouter({
         error: status === 'failed' ? (clean(body.error, 500) || 'failed') : null,
         worker: clean(body.worker, 60) || null,
       };
+      // 처리안(bot)·단계·진행률·승인 시각도 같은 기록에 남긴다.
+      for (const key of JOB_PAYLOAD_KEYS) if (body[key] !== undefined) patch[key] = body[key];
       const job = await getStore().finishJob(clean(req.params.id, 80), patch);
       if (!job) return res.status(404).json({ error: 'not found' });
       res.json({ ok: true, job });
