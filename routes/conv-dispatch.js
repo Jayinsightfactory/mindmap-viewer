@@ -42,7 +42,7 @@ const JOB_RESULT_STATUS = ['done', 'failed', 'awaiting_approval', 'needs_review'
 const JOB_CREATE_STATUS = ['queued', 'awaiting_run', 'awaiting_approval', 'needs_review', 'running'];
 // 작업 기록에 함께 보관하는 «실행 상태» 조각들(단계·진행률·로그·승인·처리안).
 //   이 값이 없으면 웹과 MOYI 가 같은 진행률을 볼 수 없다(2026-12-15 실측: 큐에 늘 비어 있었다).
-const JOB_PAYLOAD_KEYS = ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'started_at', 'finished_at', 'approved_by', 'approved_at', 'applied_at', 'canceled_at', 'bot', 'engine_mode'];
+const JOB_PAYLOAD_KEYS = ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'started_at', 'finished_at', 'approved_by', 'approved_at', 'applied_at', 'canceled_at', 'bot', 'engine_mode', 'grade'];
 const PAYLOAD_MAX_TEXT = 60000;
 const CHANNELS = ['kakao', 'whatsapp', 'wechat', 'email', 'line'];
 
@@ -355,6 +355,8 @@ function createStore(db) {
 
     // 승인 대기 작업을 사람이 승인(→ 다시 큐에 넣어 올리기만 하는 작업으로) / 거절(→ 취소).
     // 승인해도 AI를 다시 돌리지 않는다(send_only=true) — 이미 만든 결과 파일을 그대로 올린다.
+    // 봇 처리안(kind='bot')은 이 길로 승인할 수 없다 — queued 가 되면 운영 PC 일꾼이 가져가 실제로 보낸다.
+    // 봇의 모의 승인은 /jobs/:id/result 로 상태만 approved 로 바꾼다(bot.js·미니앱).
     async approveJob(id, { approve = true } = {}) {
       await ensureTables();
       const result = await db.query(
@@ -363,7 +365,7 @@ function createStore(db) {
            approved_at = CASE WHEN $2 THEN NOW() ELSE approved_at END,
            send_state = CASE WHEN $2 THEN NULL ELSE 'blocked' END,
            send_reason = CASE WHEN $2 THEN NULL ELSE '승인하지 않음' END
-         WHERE id = $1 AND status = 'awaiting_approval' RETURNING *`,
+         WHERE id = $1 AND status = 'awaiting_approval' AND kind <> 'bot' RETURNING *`,
         [id, approve !== false]
       );
       const row = result && result.rows && result.rows[0];

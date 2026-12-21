@@ -63,7 +63,7 @@ function memoryStore() {
       const job = jobs.get(id);
       if (!job) return null;
       if (['queued', 'running', 'awaiting_run', 'done', 'awaiting_approval', 'needs_review', 'approved', 'applied', 'sent', 'failed', 'canceled'].includes(String(patch.status))) job.status = patch.status;
-      for (const key of ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'approved_at', 'approved_by', 'applied_at', 'canceled_at', 'bot', 'engine_mode']) {
+      for (const key of ['action', 'action_params', 'action_state', 'steps', 'progress', 'logs', 'stop_requested', 'approved_at', 'approved_by', 'applied_at', 'canceled_at', 'bot', 'engine_mode', 'grade']) {
         if (patch[key] !== undefined) job[key] = patch[key];
       }
       return { ...job };
@@ -105,7 +105,7 @@ function memoryStore() {
     },
     async approveJob(id, { approve = true } = {}) {
       const job = jobs.get(id);
-      if (!job || job.status !== 'awaiting_approval') return null;
+      if (!job || job.status !== 'awaiting_approval' || job.kind === 'bot') return null;
       if (approve === false) {
         job.status = 'canceled';
         job.send_state = 'blocked';
@@ -378,6 +378,14 @@ describe('대화 전달 관제 공용 상태', () => {
     // 봇 처리안은 워커가 가져가지 않는다(queued 가 아니다).
     expect((await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } })).body.job).toBe(null);
 
+    // 일반 승인 주소(/jobs/:id/approve)는 봇 처리안을 queued 로 바꾸지 못한다(409).
+    const blockedApprove = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/approve`, body: { approve: true },
+    });
+    expect(blockedApprove.status).toBe(409);
+    expect((await call(server, { path: `/api/conv-dispatch/jobs/${created.body.job.id}` })).body.job.status).toBe('awaiting_approval');
+    expect((await call(server, { method: 'POST', path: '/api/conv-dispatch/jobs/next', body: { worker: 'ops-pc' } })).body.job).toBe(null);
+
     // 결과 기록으로 단계를 마저 채워도 awaiting_approval 이 done 으로 바뀌지 않고 처리안이 남는다.
     const saved = await call(server, {
       method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/result`,
@@ -387,6 +395,15 @@ describe('대화 전달 관제 공용 상태', () => {
     expect(saved.body.job.bot.confidence).toBe(0.7);
     expect(saved.body.job.steps.find((s) => s.key === 'collect').state).toBe('done');
     expect(saved.body.job.progress.percent).toBe(40);
+
+    // 전산 대조 채점(grade)은 payload 에 덧붙어 최상위 job.grade 로 읽힌다.
+    const graded = await call(server, {
+      method: 'POST', path: `/api/conv-dispatch/jobs/${created.body.job.id}/patch`,
+      body: { patch: { grade: { verdict: '정답', checked_at: '2026-12-21T12:00:00.000Z', reason: '분배 변동 이력 일치' } } },
+    });
+    expect(graded.status).toBe(200);
+    expect(graded.body.job.grade.verdict).toBe('정답');
+    expect(graded.body.job.status).toBe('awaiting_approval');
 
     // 승인 → approved(승인 시각 보관), 반영 → applied.
     const approved = await call(server, {
@@ -594,5 +611,6 @@ describe('대화 전달 관제 SQL 경로', () => {
     const approveSql = db.calls.map((c) => c.sql).find((s) => s.includes('send_only = CASE'));
     expect(approveSql).toContain("status = 'awaiting_approval'");
     expect(approveSql).toContain('approved_at = CASE');
+    expect(approveSql).toContain("kind <> 'bot'");
   });
 });
