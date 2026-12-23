@@ -2836,3 +2836,14 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 3. 남은 할 일: PR 생성 → CI 통과 → squash 머지 → worktree 정리 및 `sync-nenova-hq.js` 관제 동기화
 4. 검증 상태: 수정 8개 파일 `node --check` 8/8 PASS, `jest` 전체 62/62 suites (693/693 tests) PASS, `pstack-verify.cjs` PASS(2/2). 미검증: 실직원 PC 배포 후 데몬 재기동 시 콘솔창 팝업 실측
 5. 주의/잠금: `C:\Users\USER\mindmap-viewer` 본 폴더 미수정(운영 데몬 충돌 방지), `setup/*.ps1`·`src/win-shell.js` 미수정. 연결 목표: g18 / 학습 반영: 없음
+
+
+## 2026-12-23 Vision 워커 Codex CLI(`gpt-6-luna`) 프로바이더 전환 초안 + 실스풀 10장 카나리 실측
+- 요약: `bin/vision-worker.js`에 `VISION_CLI_PROVIDER=codex`(또는 `--provider codex`)와 `--limit <N>`(`ORBIT_VISION_LIMIT`) 옵션을 추가했다. 기존 Claude 기본 경로는 100% 유지하면서, Codex 모드에서는 `codex exec --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -s read-only -m gpt-6-luna -c model_reasoning_effort="low" -i <imgPath> -o <outFile> -`(stdin UTF-8 파이핑, `{ windowsHide: true }`, 150초 타임아웃, 429 지수 백오프, `codex-hold` 분리, Claude `quota-guard`/`cli-gate` 완전 우회)로 동작한다. 실제 밀린 서버 스풀(`/api/vision/spool`, 3,226건 대기) 10장 카나리 실측 결과 성공 10/10(100%), JSON 파싱 10/10, `screenKey`/`activity`/추출항목 각 10/10, 429 0건, 재시도 0건, 장당 최소 18.2s / 평균 25.8s / 최대 42.1s(총 294.8s) 달성.
+- 검색어: VISION_CLI_PROVIDER codex gpt-6-luna visionCodexCli vision-worker --limit codex-hold spool canary
+1. 작업 위치: `mindmap-viewer` / `feat/codex-vision-cli` / `C:\Users\USER\mv-agy-codex-vision` (로컬 커밋 완료, PR·`main` 머지 및 상주 워커 전환은 사장님 승인 대기)
+2. 완료된 것: `bin/vision-worker.js`에 `VISION_CLI_PROVIDER=codex`, `visionCodexCli`, `--limit`/`ORBIT_VISION_LIMIT`, `codex-hold` 안전장치, `[codex-vision]` 진행률·요약 로그 구현 및 실스풀 10장 카나리 실측 완료
+3. 남은 할 일: 사장님 승인 후 `feat/codex-vision-cli` 푸시 → PR 생성 → 자동 검사 통과 → squash 머지 → `.orbit\vision-spool-start.ps1` Codex 프로바이더 전환 및 병렬도(`ORBIT_CODEX_PARALLEL=2~3`) 점진 튜닝
+4. 검증 상태: `node --check bin/vision-worker.js` PASS, `pstack-verify.cjs` PASS(2/2), 기존 vision 단위 테스트 2개 스위트(7/7) PASS, 실스풀 10장 카나리 10/10(100%) 성공·JSON파싱 10/10·429 0건·Claude 호출 0건. 미검증: `ORBIT_CODEX_PARALLEL=2~4` 동시 실행 시 429 한도 여부 및 상주 워커 장시간(1,500+장) 연속 가동
+5. 주의/잠금: `C:\Users\USER\mindmap-viewer` 기본 폴더 및 `~/.orbit/vision-spool-start.ps1` 미수정. Codex 모드는 Claude `quota-guard`/`~/.claude/.credentials.json`/`quota-hold`를 건드리지 않으며 `~/.orbit/codex-hold`로 독립 제어함.
+업무 연결: 화면 없음 — 백그라운드 분석 워커 / 전 직원 캡처 스풀 Vision 해독 단계 / Claude 구독 한도 소진으로 인한 스풀 적체(3,226건) 해소 / 운영 병목 개선 / 스풀 폴링 주기마다 실행 / 2주 뒤 일일 Vision 처리량·스풀 잔량·429 발생률.
