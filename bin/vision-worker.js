@@ -19,7 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const http = require('http');
 
-const { execFile, execSync } = require('child_process');
+const { execFile, execSync, spawn } = require('child_process');
 const _ocrTriage = require('../src/ocr-triage');   // OCR/Vision 분류기(기본 off)
 const _prefilter = require('../src/vision-prefilter'); // 해독 전 싼 신호 선별(저정보 컷·전환 우선, Claude $0)
 // [2026-11-04 no-flash] _makeThumb/_perceptualHash 의 execSync('powershell …')가 캡처당 콘솔창(conhost) 깜빡임을 유발.
@@ -39,8 +39,53 @@ const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || (() => {
 })();
 const ORBIT_SERVER = process.env.ORBIT_SERVER_URL || 'https://mindmap-viewer-production-adb2.up.railway.app';
 
-// Claude CLI 경로 감지
-const CLAUDE_CLI = (() => {
+function _getArgVal(flag) {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === flag && i + 1 < argv.length && !argv[i + 1].startsWith('--')) return argv[i + 1];
+    if (argv[i].startsWith(flag + '=')) return argv[i].slice(flag.length + 1);
+  }
+  return '';
+}
+
+const VISION_CLI_PROVIDER = String(_getArgVal('--provider') || process.env.VISION_CLI_PROVIDER || 'claude').trim().toLowerCase() || 'claude';
+const IS_CODEX_PROVIDER = VISION_CLI_PROVIDER === 'codex';
+const CODEX_VISION_MODEL = process.env.ORBIT_CODEX_VISION_MODEL || 'gpt-6-luna';
+const CODEX_HOLD_FILE = path.join(os.homedir(), '.orbit', 'codex-hold');
+const VISION_LIMIT = (() => {
+  const raw = _getArgVal('--limit') || process.env.ORBIT_VISION_LIMIT || '';
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+})();
+
+function _isCodexHold() {
+  try { return fs.existsSync(CODEX_HOLD_FILE); } catch { return false; }
+}
+function _codexParallelLimit() {
+  const n = parseInt(process.env.ORBIT_CODEX_PARALLEL || '1', 10);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(4, n);
+}
+
+// Codex CLI 경로 감지 (VISION_CLI_PROVIDER=codex 전용)
+const CODEX_CLI = (() => {
+  try {
+    return execSync(process.platform === 'win32' ? 'where codex' : 'which codex', { timeout: 15000, windowsHide: true })
+      .toString().trim().split('\n')[0].trim();
+  } catch {
+    if (process.platform === 'win32') {
+      const cands = [
+        path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
+        path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'codex.cmd'),
+      ];
+      for (const p of cands) if (fs.existsSync(p)) return p;
+    }
+    return null;
+  }
+})();
+
+// Claude CLI 경로 감지 (기본 경로 — IS_CODEX_PROVIDER일 때는 호출하지 않음)
+const CLAUDE_CLI = IS_CODEX_PROVIDER ? null : (() => {
   try {
     return execSync(process.platform === 'win32' ? 'where claude' : 'which claude', { timeout: 15000, windowsHide: true })
       .toString().trim().split('\n')[0].trim();
@@ -50,9 +95,27 @@ const CLAUDE_CLI = (() => {
     return fs.existsSync(p) ? p : null;
   }
 })();
-const USE_CLI = !ANTHROPIC_KEY && !!CLAUDE_CLI;
+const USE_CLI = IS_CODEX_PROVIDER ? !!CODEX_CLI : (!ANTHROPIC_KEY && !!CLAUDE_CLI);
 const TEMP_DIR = path.join(os.tmpdir(), 'orbit-vision');
 try { fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
+
+async function _checkProviderQuota(tag, reservePct) {
+  if (IS_CODEX_PROVIDER) {
+    if (_isCodexHold()) {
+      const reason = `수동 홀드(codex-hold 파일) — Codex 분석 대기. 파일 삭제로 해제`;
+      console.log(`[${tag}][codex-hold]`, reason);
+      return { pause: true, reason };
+    }
+    return { pause: false, reason: 'codex-provider' };
+  }
+  try {
+    const q = await require('../src/quota-guard').checkQuota(reservePct || 30);
+    if (q.pause) console.log(`[${tag}][quota]`, q.reason);
+    return q;
+  } catch {
+    return { pause: false };
+  }
+}
 
 // [해독 병렬화] claude -p 호출 동시성은 src/cli-gate.js 가 관리(평상시 ORBIT_CLI_PARALLEL까지
 // 동시, 토큰 만료 임박 구간만 직렬 리프레시로 회전 토큰 보존). 과거의 전 구간 파일락
@@ -653,10 +716,204 @@ function _emitOcrEvent(ctx, ocrText) {
   } catch {}
 }
 
+// ── Codex CLI 분석 (VISION_CLI_PROVIDER=codex) ───────────────────────────────
+const _CODEX_RATE_LIMIT_RE = /\b429\b|rate[_\s-]?limit|too many requests|quota exceeded|usage_limit_reached/i;
+const _codexRunStats = {
+  target: 0,
+  attempted: 0,
+  succeeded: 0,
+  failed: 0,
+  rateLimited: 0,
+  jsonParsed: 0,
+  screenKeyCount: 0,
+  activityCount: 0,
+  extractedCount: 0,
+  durationsSec: [],
+  errors: {},
+  lastStopReason: null,
+  startedAt: 0,
+};
+function _resetCodexRunStats(target) {
+  _codexRunStats.target = target || 0;
+  _codexRunStats.attempted = 0;
+  _codexRunStats.succeeded = 0;
+  _codexRunStats.failed = 0;
+  _codexRunStats.rateLimited = 0;
+  _codexRunStats.jsonParsed = 0;
+  _codexRunStats.screenKeyCount = 0;
+  _codexRunStats.activityCount = 0;
+  _codexRunStats.extractedCount = 0;
+  _codexRunStats.durationsSec = [];
+  _codexRunStats.errors = {};
+  _codexRunStats.lastStopReason = null;
+  _codexRunStats.startedAt = Date.now();
+}
+function _recordCodexError(errType) {
+  const k = String(errType || 'unknown');
+  _codexRunStats.errors[k] = (_codexRunStats.errors[k] || 0) + 1;
+}
+function _printCodexSummary() {
+  const s = _codexRunStats;
+  const ds = s.durationsSec;
+  const minS = ds.length ? Math.min(...ds).toFixed(1) : '0.0';
+  const maxS = ds.length ? Math.max(...ds).toFixed(1) : '0.0';
+  const avgS = ds.length ? (ds.reduce((a, b) => a + b, 0) / ds.length).toFixed(1) : '0.0';
+  const totalS = s.startedAt ? ((Date.now() - s.startedAt) / 1000).toFixed(1) : '0.0';
+  const errSummary = Object.keys(s.errors).length ? ` · 오류=${JSON.stringify(s.errors)}` : '';
+  const stopInfo = s.lastStopReason ? ` · 멈춤사유=${s.lastStopReason}` : '';
+  console.log(
+    `[codex-vision] 요약: 시도 ${s.attempted}건 · 성공 ${s.succeeded} · 실패 ${s.failed} · 429 ${s.rateLimited}` +
+    ` · JSON파싱 ${s.jsonParsed}/${s.attempted} · screenKey ${s.screenKeyCount}/${s.attempted}` +
+    ` · activity ${s.activityCount}/${s.attempted} · 추출항목 ${s.extractedCount}/${s.attempted}` +
+    ` · 소요 min=${minS}s avg=${avgS}s max=${maxS}s total=${totalS}s${errSummary}${stopInfo}`
+  );
+}
+
+function _runCodexExecOnce(imgPath, prompt, opts) {
+  const model = (opts && opts.model) || CODEX_VISION_MODEL;
+  const timeoutMs = (opts && opts.timeoutMs) || 150000;
+  const codexBin = (opts && opts.codexCli) || CODEX_CLI;
+  const outFile = (opts && opts.outFile) || path.join(TEMP_DIR, `codex-out-${Date.now()}-${Math.floor(Math.random() * 1e6)}.txt`);
+
+  return new Promise((resolve) => {
+    if (!codexBin) {
+      resolve({ ok: false, rateLimited: false, errorType: 'no_cli', error: 'Codex CLI를 찾을 수 없음', text: '' });
+      return;
+    }
+    const args = [
+      'exec',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '--ignore-user-config',
+      '--ignore-rules',
+      '-s', 'read-only',
+      '-m', model,
+      '-c', 'model_reasoning_effort="low"',
+      '-i', imgPath,
+      '-o', outFile,
+      '-',
+    ];
+    let settled = false;
+    let child = null;
+    let hard = null;
+    let stdout = '';
+    let stderr = '';
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (hard) clearTimeout(hard);
+      try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch {}
+      resolve(res);
+    };
+
+    try {
+      child = spawn(codexBin, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.stdout.on('data', (c) => { if (stdout.length < 2 * 1024 * 1024) stdout += c.toString('utf8'); });
+      child.stderr.on('data', (c) => { if (stderr.length < 512 * 1024) stderr += c.toString('utf8'); });
+      child.stdin.on('error', () => {});
+      child.stdin.end(String(prompt || ''), 'utf8');
+
+      child.on('error', (err) => {
+        finish({ ok: false, rateLimited: false, errorType: 'spawn_error', error: String(err.message || '').slice(0, 200), text: '' });
+      });
+
+      child.on('close', (code) => {
+        let outText = '';
+        try {
+          if (fs.existsSync(outFile)) outText = fs.readFileSync(outFile, 'utf8').trim();
+        } catch {}
+        if (!outText && stdout.trim()) outText = stdout.trim();
+
+        const combinedErr = `${stderr}\n${stdout}`;
+        const rateLimited = _CODEX_RATE_LIMIT_RE.test(combinedErr);
+        if (code !== 0 && !outText) {
+          finish({
+            ok: false,
+            rateLimited,
+            errorType: rateLimited ? 'rate_limit_429' : `exit_${code}`,
+            error: (stderr || stdout || `exit ${code}`).trim().slice(0, 240),
+            text: '',
+          });
+          return;
+        }
+        if (rateLimited && !outText) {
+          finish({ ok: false, rateLimited: true, errorType: 'rate_limit_429', error: '429/rate-limit 응답', text: '' });
+          return;
+        }
+        finish({ ok: true, rateLimited: false, errorType: null, error: null, text: outText });
+      });
+
+      hard = setTimeout(() => {
+        console.warn(`  [codex-vision] 강제 마감: ${Math.round(timeoutMs / 1000)}초 무응답 — 프로세스 트리 종료`);
+        try {
+          if (child && child.pid) {
+            if (process.platform === 'win32') execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+            else child.kill('SIGKILL');
+          }
+        } catch {}
+        finish({ ok: false, rateLimited: false, errorType: 'timeout', error: `${Math.round(timeoutMs / 1000)}초 타임아웃`, text: '' });
+      }, timeoutMs);
+    } catch (e) {
+      finish({ ok: false, rateLimited: false, errorType: 'spawn_exception', error: String(e.message || '').slice(0, 200), text: '' });
+    }
+  });
+}
+
+async function visionCodexCli(imgPath, prompt, opts = {}) {
+  const maxRetries = Number.isFinite(opts.maxRetries) ? opts.maxRetries : 2;
+  const baseBackoffMs = Number.isFinite(opts.baseBackoffMs) ? opts.baseBackoffMs : 5000;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (_isCodexHold()) {
+      _codexRunStats.lastStopReason = 'codex-hold';
+      console.warn('  [codex-vision] 멈춤 사유: 수동 홀드(codex-hold 파일)');
+      return null;
+    }
+    const r = await _runCodexExecOnce(imgPath, prompt, opts);
+    if (r.ok && r.text) {
+      return _parseResult(r.text);
+    }
+    if (r.rateLimited) {
+      _codexRunStats.rateLimited++;
+      _recordCodexError('rate_limit_429');
+      _codexRunStats.lastStopReason = '429/rate-limit';
+      if (attempt < maxRetries) {
+        const waitMs = baseBackoffMs * Math.pow(3, attempt);
+        console.warn(`  [codex-vision] 429/한도 감지 — ${Math.round(waitMs / 1000)}초 지수 백오프 후 재시도 (${attempt + 1}/${maxRetries})`);
+        await new Promise((res) => setTimeout(res, waitMs));
+        continue;
+      }
+      console.warn('  [codex-vision] 멈춤 사유: 429/rate-limit 재시도 한도 초과');
+      return null;
+    }
+    _recordCodexError(r.errorType || 'exec_failed');
+    console.warn(`  [codex-vision] CLI 실패(${r.errorType}): ${String(r.error || '').slice(0, 180)}`);
+    return null;
+  }
+  return null;
+}
+
+async function visionCodexAnalyze(base64, ctx, model) {
+  const ext = String(base64).startsWith('/9j/') ? 'jpg' : 'png';
+  const tmpFile = path.join(TEMP_DIR, `cap-codex-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${ext}`);
+  try {
+    fs.writeFileSync(tmpFile, Buffer.from(base64, 'base64'));
+    const prompt = _buildPrompt(ctx);
+    return await visionCodexCli(tmpFile, prompt, { model: model || CODEX_VISION_MODEL });
+  } finally {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
 // ── 통합 분석 함수 (1회 재시도 포함) ─────────────────────────────────────────
 async function visionAnalyze(base64, ctx) {
   await _refreshWfCatalog(); await _refreshUidName();
-  const analyze = USE_CLI ? visionCli : ANTHROPIC_KEY ? visionApi : null;
+  if (IS_CODEX_PROVIDER) {
+    if (!CODEX_CLI) throw new Error('Codex CLI 필요 (VISION_CLI_PROVIDER=codex)');
+    if (_isCodexHold()) { _codexRunStats.lastStopReason = 'codex-hold'; return null; }
+  }
+  const analyze = IS_CODEX_PROVIDER ? visionCodexAnalyze : (USE_CLI ? visionCli : ANTHROPIC_KEY ? visionApi : null);
   if (!analyze) throw new Error('Claude CLI 또는 ANTHROPIC_API_KEY 필요');
 
   // ── OCR 트리아지 (env VISION_OCR_TRIAGE=shadow|on, 기본 off) ─────────────────
@@ -679,20 +936,62 @@ async function visionAnalyze(base64, ctx) {
     } catch (e) { console.warn(`  [ocr-triage] 실패(무시, Vision 진행): ${e.message}`); }
   }
 
-  const model = pickModel(ctx); // 화면 가치별 모델 (핵심=Sonnet, 나머지=Haiku)
-  if (ROUTER_ON) console.log(`  [모델] ${model || '기본'} ← ${((ctx && ctx.name) || '').slice(0, 24)}`);
+  const model = IS_CODEX_PROVIDER ? CODEX_VISION_MODEL : pickModel(ctx);
+  if (!IS_CODEX_PROVIDER && ROUTER_ON) console.log(`  [모델] ${model || '기본'} ← ${((ctx && ctx.name) || '').slice(0, 24)}`);
 
+  const t0 = Date.now();
   let result = await analyze(base64, ctx, model);
-  if (_isValidResult(result)) { _ocrTriage.feedback(_triageText, result); return result; }
+  if (_isValidResult(result)) {
+    if (IS_CODEX_PROVIDER) _noteCodexAttempt(result, (Date.now() - t0) / 1000);
+    _ocrTriage.feedback(_triageText, result);
+    return result;
+  }
 
-  // 1회 재시도
-  console.log('  ⟳ 빈 결과 — 1회 재시도');
-  await new Promise(r => setTimeout(r, 3000));
-  result = await analyze(base64, ctx, model);
-  if (_isValidResult(result)) return result;
+  // 1회 재시도 (Codex 홀드/429 중단 시 재시도 생략)
+  if (!IS_CODEX_PROVIDER || (!_isCodexHold() && _codexRunStats.lastStopReason !== '429/rate-limit')) {
+    console.log('  ⟳ 빈 결과 — 1회 재시도');
+    await new Promise(r => setTimeout(r, 3000));
+    result = await analyze(base64, ctx, model);
+    if (_isValidResult(result)) {
+      if (IS_CODEX_PROVIDER) _noteCodexAttempt(result, (Date.now() - t0) / 1000);
+      _ocrTriage.feedback(_triageText, result);
+      return result;
+    }
+  }
 
+  if (IS_CODEX_PROVIDER) {
+    if (result && result.raw !== undefined) _recordCodexError('json_parse_fail');
+    _noteCodexAttempt(null, (Date.now() - t0) / 1000);
+  }
   console.warn(`  ✗ 재시도 후에도 빈 결과 (${ctx.hostname}/${ctx.name})`);
   return null;
+}
+
+function _noteCodexAttempt(result, elapsedSec) {
+  const s = _codexRunStats;
+  s.attempted++;
+  s.durationsSec.push(elapsedSec);
+  const ok = !!result;
+  if (ok) {
+    s.succeeded++;
+    if (result.raw === undefined) s.jsonParsed++;
+    if (result.screenKey && typeof result.screenKey === 'string') s.screenKeyCount++;
+    if (result.activity && typeof result.activity === 'string') s.activityCount++;
+    const hasFields = Array.isArray(result.fields) && result.fields.length > 0;
+    const ent = result.entities || {};
+    const hasEntities = (Array.isArray(ent.customers) && ent.customers.length > 0)
+      || (Array.isArray(ent.products) && ent.products.length > 0)
+      || (Array.isArray(ent.quantities) && ent.quantities.length > 0)
+      || (Array.isArray(ent.amounts) && ent.amounts.length > 0)
+      || !!ent.orderCycle;
+    const hasTables = Array.isArray(result.tables) && result.tables.length > 0;
+    if (hasFields || hasEntities || hasTables) s.extractedCount++;
+  } else {
+    s.failed++;
+  }
+  const denom = s.target || s.attempted;
+  const pct = denom ? Math.min(100, Math.round((s.attempted / denom) * 100)) : 0;
+  console.log(`[codex-vision] ${s.attempted}/${denom} (${pct}%) ${ok ? '완료' : '실패'} (${elapsedSec.toFixed(1)}s)`);
 }
 
 // ── 결과 서버 전송 ────────────────────────────────────────────────────────────
@@ -869,11 +1168,8 @@ async function processBatch() {
 // ── 서버 큐 모드: /api/vision/queue에서 이미지 가져와 CLI 분석 ───────────────
 async function processServerQueue() {
   if (_pqBusy) return 0;
-  // 구독 사용량 가드: 사용자 몫 30% 보전 — 사용량 70%↑면 이번 사이클 스킵(리셋 후 자동 재개)
-  try {
-    const q = await require('../src/quota-guard').checkQuota(30);
-    if (q.pause) { console.log('[quota]', q.reason); return 0; }
-  } catch {}
+  const q = await _checkProviderQuota('vision-queue', 30);
+  if (q.pause) return 0;
   _pqBusy = true;
   try {
     const url = new URL('/api/vision/queue', ORBIT_SERVER);
@@ -933,9 +1229,12 @@ async function processServerQueue() {
     console.log(`[vision-queue] 처리 ${work.length}건 (트리아지 컷 ${cut}, 큐:${batch.length} 누적:${pending.length}, 대기:${queueData.pending || 0}) · ${_prefilter.logLine()}`);
 
     let done = 0;
+    let attempted = 0;
     for (const item of work) {
+      if (VISION_LIMIT > 0 && attempted >= VISION_LIMIT) break;
       try {
         if (!item.imageBase64) { console.warn('  이미지 없음, 스킵'); continue; }
+        attempted++;
         console.log(`[vision-queue] ${item.hostname}/${item.app}: ${item.windowTitle || ''}`);
 
         const result = await visionAnalyze(item.imageBase64, {
@@ -1009,10 +1308,8 @@ function _parseLocalCaptureName(f) {
 
 async function processLocalDir() {
   if (_localBusy) return 0;
-  try {
-    const q = await require('../src/quota-guard').checkQuota(30);
-    if (q.pause) { console.log('[vision-local][quota]', q.reason); return 0; }
-  } catch {}
+  const q = await _checkProviderQuota('vision-local', 30);
+  if (q.pause) return 0;
   _localBusy = true;
   try {
     let files;
@@ -1028,11 +1325,13 @@ async function processLocalDir() {
       if (c.trigger === 'mouse_click' || c.trigger === 'fallback-appchange' || c.epoch - lastKept >= LOCAL_MIN_GAP_MS) { work.push(c); lastKept = c.epoch; }
       else _localDone.add(c.f); // 컷도 처리완료로 기록(재스캔 방지)
     }
-    const batch = work.slice(0, LOCAL_BATCH);
+    const batch = work.slice(0, VISION_LIMIT > 0 ? Math.min(LOCAL_BATCH, VISION_LIMIT * 3) : LOCAL_BATCH);
     console.log(`[vision-local] 대상 ${batch.length}/${work.length}건 (신규후보 ${cand.length}, 폴더 ${LOCAL_DIR})`);
 
     let done = 0;
+    let attempted = 0;
     for (const c of batch) {
+      if (VISION_LIMIT > 0 && attempted >= VISION_LIMIT) break;
       try {
         const full = path.join(LOCAL_DIR, c.f);
         const stat = fs.statSync(full);
@@ -1044,6 +1343,7 @@ async function processLocalDir() {
         try { side = JSON.parse(fs.readFileSync(full.replace(/\.png$/i, '.json'), 'utf8')) || {}; } catch {}
         // [E1] 직전과 시각적으로 같은 화면이면 분석 스킵(처리완료 기록해 재스캔 방지)
         if (await _isDupFrame(base64, _dedupKey(LOCAL_USER || host, side.app || 'local', side.windowTitle || ''), c.epoch)) { _localDone.add(c.f); continue; }
+        attempted++;
         const result = await visionAnalyze(base64, {
           hostname: host, name: side.app || 'capture', windowTitle: side.windowTitle || '', trigger: c.trigger,
           forceModel: LOCAL_FORCE_MODEL,
@@ -1111,35 +1411,56 @@ function _spoolReq(method, pathQ, timeout) {
 }
 async function processSpool() {
   if (_spoolBusy) return 0;
-  try {
-    const q = await require('../src/quota-guard').checkQuota(30);
-    if (q.pause) { console.log('[vision-spool][quota]', q.reason); return 0; }
-  } catch {}
+  const q = await _checkProviderQuota('vision-spool', 30);
+  if (q.pause) return 0;
   _spoolBusy = true;
+  const limitCtx = VISION_LIMIT > 0 ? { max: VISION_LIMIT, attempted: 0 } : null;
+  if (IS_CODEX_PROVIDER) _resetCodexRunStats(VISION_LIMIT || SPOOL_BATCH_N);
   try {
     // [순서 분석] 지정 사용자는 캡처 오래된 순으로, 병렬 없이 한 장씩 → 직전 화면 맥락이 이어진다.
     let seqDone = 0;
     for (const su of SEQ_USERS) {
+      if (limitCtx && limitCtx.attempted >= limitCtx.max) break;
       const sl = await _spoolReq('GET', `/api/vision/spool/list?n=${SEQ_BATCH_N}&user=${encodeURIComponent(su)}&order=asc`);
       const items = ((sl && sl.batch) || []).filter((x) => x.userId === su).sort((a, b) => String(a.ts || a.file).localeCompare(String(b.ts || b.file)));
       if (items.length) console.log(`[vision-spool][순서] ${su.slice(0, 10)} ${items.length}건 시간순`);
-      for (const it of items) { if (await _processSpoolItem(it, true)) seqDone++; }
+      for (const it of items) {
+        if (limitCtx && limitCtx.attempted >= limitCtx.max) break;
+        if (IS_CODEX_PROVIDER && _isCodexHold()) break;
+        if (await _processSpoolItem(it, true, limitCtx)) seqDone++;
+      }
     }
-    const list = await _spoolReq('GET', `/api/vision/spool/list?n=${SPOOL_BATCH_N}`);
+    if (limitCtx && limitCtx.attempted >= limitCtx.max) {
+      if (IS_CODEX_PROVIDER) _printCodexSummary();
+      return seqDone;
+    }
+    const fetchN = VISION_LIMIT > 0 ? Math.max(SPOOL_BATCH_N, VISION_LIMIT * 4) : SPOOL_BATCH_N;
+    const list = await _spoolReq('GET', `/api/vision/spool/list?n=${fetchN}`);
     const batch = ((list && list.batch) || []).filter((x) => !SEQ_USERS.includes(x.userId));
-    if (!batch.length) { console.log(`[vision-spool] 신규 없음 (대기 ${list ? list.pending : '?'})`); return seqDone; }
+    if (!batch.length) {
+      console.log(`[vision-spool] 신규 없음 (대기 ${list ? list.pending : '?'})`);
+      if (IS_CODEX_PROVIDER) _printCodexSummary();
+      return seqDone;
+    }
     // [선별] 전환/입력 트리거를 상위로(루틴 파악 가치 최대), 주기·유휴성은 하위 → 배치 상한에서 먼저 밀림
     batch.sort((a, b) => _prefilter.triggerRank(a.trigger) - _prefilter.triggerRank(b.trigger));
-    console.log(`[vision-spool] 대상 ${batch.length}건 (전체 대기 ${list.pending}, 병렬 ${require('../src/cli-gate').parallelLimit()})`);
-    // [해독 병렬화] 항목을 cli-gate 레인으로 동시 처리(레인=1이면 기존 직렬과 동일)
-    const done = await _runPool(batch, (it) => _processSpoolItem(it, false));
+    const parLimit = IS_CODEX_PROVIDER ? _codexParallelLimit() : require('../src/cli-gate').parallelLimit();
+    console.log(`[vision-spool] 대상 ${batch.length}건 (전체 대기 ${list.pending}, 병렬 ${parLimit}${VISION_LIMIT > 0 ? `, 상한 ${VISION_LIMIT}건` : ''})`);
+    // [해독 병렬화] 항목을 레인으로 동시 처리(레인=1이면 기존 직렬과 동일)
+    const done = await _runPool(batch, (it) => {
+      if (limitCtx && limitCtx.attempted >= limitCtx.max) return Promise.resolve(false);
+      if (IS_CODEX_PROVIDER && _isCodexHold()) return Promise.resolve(false);
+      return _processSpoolItem(it, false, limitCtx);
+    }, parLimit);
     console.log(`[vision-spool] 처리 ${done}건 전송·삭제 · ${_prefilter.logLine()}`);
+    if (IS_CODEX_PROVIDER) _printCodexSummary();
     return done + seqDone;
   } catch (e) { console.error('[vision-spool] 에러:', e.message); return 0; }
   finally { _spoolBusy = false; }
 }
 // [2026-12-01] 스풀 한 건 처리(예전 _runPool 콜백 본문). seq=true 면 같은 창·무조작/같은 화면 건너뛰기 없이 분석.
-async function _processSpoolItem(it, seq) {
+async function _processSpoolItem(it, seq, limitCtx) {
+      if (limitCtx && limitCtx.attempted >= limitCtx.max) return false;
       const full = await _spoolReq('GET', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`);
       if (!full || !full.imageBase64) { // 못 읽으면 삭제해 무한루프 방지
         await _spoolReq('DELETE', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`); return false;
@@ -1169,6 +1490,10 @@ async function _processSpoolItem(it, seq) {
         _emitSkipEvent('pixel_dup', { ...full, userId: full.userId || it.userId });
         await _spoolReq('DELETE', `/api/vision/spool/file?user=${encodeURIComponent(it.userId)}&file=${encodeURIComponent(it.file)}`);
         return false;
+      }
+      if (limitCtx) {
+        if (limitCtx.attempted >= limitCtx.max) return false;
+        limitCtx.attempted++;
       }
       const result = await visionAnalyze(full.imageBase64, {
         hostname: full.hostname, name: full.app || 'capture', windowTitle: full.windowTitle || '', trigger: full.trigger,
@@ -1241,8 +1566,10 @@ function _loop(fn, ms) { setInterval(() => { if (!_reloadIfCodeChanged()) fn(); 
 // [해독 병렬화] 배치 항목을 cli-gate.parallelLimit() 레인으로 동시에 처리한다. 레인 수가 1이면
 // 기존 직렬 처리와 동일. fn(item) 이 truthy 를 반환하면 done 으로 센다. 호출 수는 cli-gate 의
 // in-process 세마포어가 한 번 더 상한을 걸어 안전(토큰 만료 임박엔 자동 직렬 리프레시).
-async function _runPool(items, fn) {
-  const limit = require('../src/cli-gate').parallelLimit();
+async function _runPool(items, fn, explicitLimit) {
+  const limit = Number.isFinite(explicitLimit) && explicitLimit > 0
+    ? explicitLimit
+    : (IS_CODEX_PROVIDER ? _codexParallelLimit() : require('../src/cli-gate').parallelLimit());
   let idx = 0, done = 0;
   const lanes = Array.from({ length: Math.max(1, limit) }, async () => {
     while (idx < items.length) {
@@ -1255,22 +1582,29 @@ async function _runPool(items, fn) {
 }
 
 async function main() {
-  console.log('[vision-worker] Claude Vision 분석 워커');
-  if (!ANTHROPIC_KEY && !CLAUDE_CLI) {
+  console.log(`[vision-worker] ${IS_CODEX_PROVIDER ? 'Codex' : 'Claude'} Vision 분석 워커`);
+  if (IS_CODEX_PROVIDER) {
+    if (!CODEX_CLI) {
+      console.error('Codex CLI 필요 (VISION_CLI_PROVIDER=codex) — codex 명령어를 찾을 수 없습니다.');
+      process.exit(1);
+    }
+  } else if (!ANTHROPIC_KEY && !CLAUDE_CLI) {
     console.error('Claude CLI 또는 ANTHROPIC_API_KEY 필요');
     console.error('  방법 1: Claude Max 구독 → claude 명령어 설치');
     console.error('  방법 2: ANTHROPIC_API_KEY=sk-xxx node bin/vision-worker.js');
     process.exit(1);
   }
-  console.log(`  모드: ${USE_CLI ? 'Claude CLI (Max 구독)' : 'API 키'}`);
+  console.log(`  모드: ${IS_CODEX_PROVIDER ? `Codex CLI (${CODEX_VISION_MODEL})` : (USE_CLI ? 'Claude CLI (Max 구독)' : 'API 키')}`);
   console.log(`  소스: ${SPOOL_MODE ? '스풀 (전 직원 백로그 /api/vision/spool)' : LOCAL_MODE ? '로컬 폴더 (' + LOCAL_DIR + ')' : SERVER_QUEUE_MODE ? '서버 큐 (/api/vision/queue)' : 'Google Drive'}`);
-  if (CLAUDE_CLI) console.log(`  CLI: ${CLAUDE_CLI}`);
+  if (IS_CODEX_PROVIDER && CODEX_CLI) console.log(`  CLI: ${CODEX_CLI}`);
+  else if (CLAUDE_CLI) console.log(`  CLI: ${CLAUDE_CLI}`);
+  if (VISION_LIMIT > 0) console.log(`  상한: ${VISION_LIMIT}건 (--limit)`);
   console.log(`  서버: ${ORBIT_SERVER}`);
   console.log(`  폴링: ${(SPOOL_MODE ? SPOOL_POLL_MS / 1000 : SERVER_QUEUE_MODE ? SERVER_QUEUE_POLL_MS / 1000 : POLL_INTERVAL / 1000)}초`);
 
   if (SPOOL_MODE) {
     // 스풀 모드: 서버 볼륨에 모인 전 직원 백로그를 무과금 CLI로 소진(라우터 정상 작동)
-    console.log(`  스풀 배치 ${SPOOL_BATCH_N} · 라우터 ${ROUTER_ON ? 'ON(핵심=Sonnet)' : 'OFF'}`);
+    console.log(`  스풀 배치 ${SPOOL_BATCH_N} · ${IS_CODEX_PROVIDER ? `Codex 모델 ${CODEX_VISION_MODEL}` : `라우터 ${ROUTER_ON ? 'ON(핵심=Sonnet)' : 'OFF'}`}`);
     const first = await processSpool();
     console.log(`[vision-spool] 첫 배치: ${first}건`);
     if (process.argv.includes('--once')) { process.exit(0); }
@@ -1302,4 +1636,4 @@ async function main() {
 
 // [2026-09-29] require 시(bin/vision-backfill.js) 메인루프 미실행 — 직접 실행할 때만 동작(기존 동작 불변)
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });
-module.exports = { visionAnalyze, visionCli, _buildPrompt, _parseResult, _isValidResult, _refreshWfCatalog, _workflowBlock, pickModel, _isDupHash, _dupCache, _dedupKey, _getPrevSummary, _notePrevSummary, _histByUser, _parseLocalCaptureName, ORBIT_SERVER, ORBIT_TOKEN, USE_CLI, CLAUDE_CLI };
+module.exports = { visionAnalyze, visionCli, visionCodexCli, _buildPrompt, _parseResult, _isValidResult, _refreshWfCatalog, _workflowBlock, pickModel, _isDupHash, _dupCache, _dedupKey, _getPrevSummary, _notePrevSummary, _histByUser, _parseLocalCaptureName, ORBIT_SERVER, ORBIT_TOKEN, USE_CLI, CLAUDE_CLI, CODEX_CLI, VISION_CLI_PROVIDER, CODEX_VISION_MODEL, VISION_LIMIT, _codexRunStats };
