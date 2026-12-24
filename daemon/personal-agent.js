@@ -1179,9 +1179,30 @@ async function main() {
     } catch {}
 
     clipboardWatcher.start((evt) => {
-      _reportEvent('clipboard.change', { text: evt.text, length: evt.length, sourceApp: evt.sourceApp, privacy: evt.privacy }); // privacy: 게이트 차단 시 {redacted,kind,reason,charCount}
+      _reportEvent('clipboard.change', {
+        text: evt.text,
+        length: evt.length,
+        sourceApp: evt.sourceApp,
+        windowTitle: evt.windowTitle,
+        privacy: evt.privacy,
+        isTabularTsv: evt.isTabularTsv,
+        isMultiRowTable: evt.isMultiRowTable,
+        rowCount: evt.rowCount,
+        colCount: evt.colCount,
+        tsvRows: evt.tsvRows,
+        tsvCols: evt.tsvCols,
+        contentFingerprint: evt.contentFingerprint,
+        structureHash: evt.structureHash,
+        redacted: evt.redacted,
+        redactedTypes: evt.redactedTypes,
+        orderFormat: evt.orderFormat,
+      });
       // 주문 패턴 분석
       if (orderDetector) orderDetector.analyzeClipboard(evt);
+    }, {
+      onFlow: (flowEvt) => {
+        _reportEvent('clipboard.flow', flowEvt);
+      },
     });
   } catch (err) {
     console.error('[personal-agent] 클립보드 감시 시작 실패:', err.message);
@@ -1284,10 +1305,30 @@ async function main() {
   let fileChangeWatcher = null;
   // ②-g' 발주서 xlsx 셀값 수집기 (원본 파일 → 서버 파싱). 발주서만 선별 업로드.
   let excelCollector = null;
+  let frictionTracker = null;
+  let _frictionFlushTimer = null;
+  const _frictionQueue = [];
+  const _flushFrictionQueue = () => {
+    if (_frictionQueue.length === 0) return;
+    const batch = _frictionQueue.splice(0, 50);
+    _reportBatch('work.friction', batch);
+  };
+  try {
+    frictionTracker = require(path.join(ROOT, 'src/friction-signal-tracker')).defaultTracker;
+    frictionTracker.setListener((evt) => {
+      if (_frictionQueue.length < 200) _frictionQueue.push({ ...evt, t: evt.timestamp });
+    });
+    _frictionFlushTimer = setInterval(_flushFrictionQueue, 5000);
+    if (_frictionFlushTimer.unref) _frictionFlushTimer.unref();
+  } catch {}
   try {
     _stage('excel-collector');
     excelCollector = require(path.join(ROOT, 'src/excel-collector'));
-    excelCollector.init({ serverUrl: REMOTE_URL, token: REMOTE_TOKEN });
+    excelCollector.init({
+      serverUrl: REMOTE_URL,
+      token: REMOTE_TOKEN,
+      onDiff: (diffEvt) => _reportEvent('excel.sheet.diff', diffEvt),
+    });
   } catch (err) {
     console.warn('[personal-agent] 발주서 수집기 시작 실패:', err.message);
   }
@@ -1312,6 +1353,15 @@ async function main() {
     fileChangeWatcher = require(path.join(ROOT, 'src/file-change-watcher'));
     fileChangeWatcher.start((evt) => {
       _reportEvent('file.change', { filename: evt.filename, dir: evt.dir, eventType: evt.eventType, isExcel: evt.isExcel });
+      if (evt.eventType === 'change') {
+        try {
+          frictionTracker?.recordSave({
+            filename: evt.filename,
+            fullPath: evt.fullPath,
+            source: 'file_change',
+          });
+        } catch {}
+      }
       try { workFileUploader?.onFileChange(evt); } catch {}
       // 알고리즘 B: 발주서 엑셀 파일 감지 → 별도 이벤트
       if (evt.isPurchaseOrder) {
@@ -1462,6 +1512,8 @@ async function main() {
     try { screenCapture?.stop(); } catch {}
     try { clipboardWatcher?.stop(); } catch {}
     try { fileChangeWatcher?.stop(); } catch {}
+    if (_frictionFlushTimer) { clearInterval(_frictionFlushTimer); _frictionFlushTimer = null; }
+    try { _flushFrictionQueue(); } catch {}
     try { require(path.join(ROOT, 'src/chrome-url-watcher'))?.stop?.(); } catch {}
     try { resourceGovernor?.stop?.(); } catch {}
     try { workActionRecorder?.stop?.(); } catch {}

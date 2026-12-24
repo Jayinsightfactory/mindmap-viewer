@@ -64,16 +64,20 @@ async function extractDocx(filePath) {
 
 // ── 파서: .xlsx / .xls ───────────────────────────────────────────────────────
 async function extractXlsx(filePath) {
-  const XLSX  = require('xlsx');
-  const wb    = XLSX.readFile(filePath, { sheetRows: 2000 });
+  const { extractWorkbookSignals } = require('./excel-signal-extractor');
+  const extracted = extractWorkbookSignals(filePath, { maxRows: 2000, maxCells: 10000, maxSheets: 30 });
   const lines = [];
-  for (const sheetName of wb.SheetNames) {
-    const ws   = wb.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-    lines.push(`[시트: ${sheetName}]`);
-    for (const row of rows) {
+  for (const s of extracted.sheets) {
+    lines.push(`[시트: ${s.sheet}]`);
+    for (const row of s.rows) {
       const line = row.map(v => String(v ?? '')).join('\t');
       if (line.trim()) lines.push(line);
+    }
+    if (Array.isArray(s.formulas) && s.formulas.length > 0) {
+      lines.push(`[수식: ${s.sheet} (${s.formulas.length}개)]`);
+      for (const fm of s.formulas.slice(0, 200)) {
+        lines.push(`${fm.cell}\t${fm.formula}\t${fm.template}`);
+      }
     }
   }
   return lines.join('\n');

@@ -1039,11 +1039,20 @@ function capture(trigger = 'manual') {
       const _side = { app: _mc.app || '', windowTitle: _mc.title || '', trigger };
       // [2026-10-05 어디에넣음] 캡처 직전 클릭 좌표(30초 내) + 엑셀이면 시트·셀주소·수식줄값(UIA, 실패 시 생략)
       if (_lastClick && now - _lastClick.t <= 30000) _side.lastClick = { x: _lastClick.x, y: _lastClick.y, agoMs: now - _lastClick.t };
+      let _xc = null;
+      try {
+        _xc = require('./excel-cell-context');
+        if (_xc.isExcel(_mc.app, _mc.title)) {
+          const _warmExcel = _xc.getSnapshot(_mc.title, now);
+          if (_warmExcel) _side.excel = _warmExcel;
+        }
+      } catch {}
       const _sidePath = filepath.replace(/\.png$/i, '.json');
       fs.writeFileSync(_sidePath, JSON.stringify(_side));
       try {
-        const _xc = require('./excel-cell-context');
-        if (_xc.isExcel(_mc.app, _mc.title)) _xc.probe(_mc.title, (ex) => { if (ex) { try { fs.writeFileSync(_sidePath, JSON.stringify({ ..._side, excel: ex })); } catch {} } });
+        if (_xc && _xc.isExcel(_mc.app, _mc.title)) {
+          _xc.probe(_mc.title, (ex) => { if (ex) { try { fs.writeFileSync(_sidePath, JSON.stringify({ ..._side, excel: ex })); } catch {} } });
+        }
       } catch {}
     } catch {}
 
