@@ -479,6 +479,12 @@ app.use((req, res, next) => {
   next();
 });
 
+// ─── 응답 gzip/brotli 압축 (2026-12-25 P0 트래픽 절감) ─────────────────────────
+// Express 에 compression 미들웨어가 없어 JSON 응답이 압축 없이 5~8배 크기로 나가던 것을 줄인다.
+// SSE(text/event-stream)·이미 압축된 응답·x-no-compression 요청·no-transform 응답·
+// 1KB 미만·비압축 형식은 건너뛴다 (설정은 src/response-compression.js).
+app.use(require('./src/response-compression').middleware);
+
 // Rate Limiting: API 남용 방지 (15분 당 최대 2000회)
 const _rlOpts = { validate: { xForwardedForHeader: false, trustProxy: false, ip: false } };
 const apiLimiter = rateLimit({
