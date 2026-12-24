@@ -207,6 +207,22 @@ describe('대화 전달 관제 공용 상태', () => {
     expect((await call(server, { method: 'PATCH', path: '/api/conv-dispatch/state', body: {} })).body.error).toBe('nothing to change');
   });
 
+  test('감시 방 상한은 300 — 60방을 넘겨 저장해도 그대로 남고 300방에서 자른다', async () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ channel: 'whatsapp', room: `방 ${i + 1}` }));
+    const saved = await call(server, { method: 'PATCH', path: '/api/conv-dispatch/state', body: { watch: many } });
+    expect(saved.status).toBe(200);
+    expect(saved.body.changed).toEqual(['watch']);
+    const state = (await call(server, { path: '/api/conv-dispatch/state' })).body;
+    expect(state.watch.rooms).toHaveLength(120);
+    expect(state.watch.rooms[119]).toEqual({ channel: 'whatsapp', room: '방 120' });
+
+    const over = Array.from({ length: 330 }, (_, i) => ({ channel: 'kakao', room: `과다 ${i + 1}` }));
+    await call(server, { method: 'PATCH', path: '/api/conv-dispatch/state', body: { watch: over } });
+    const capped = (await call(server, { path: '/api/conv-dispatch/state' })).body;
+    expect(capped.watch.rooms).toHaveLength(300);
+    expect(capped.watch.rooms[299]).toEqual({ channel: 'kakao', room: '과다 300' });
+  });
+
   test('번역 캐시 — 같은 문장 해시는 한 벌, 두 화면이 같은 값을 받는다', async () => {
     const h = crypto.createHash('sha256').update('Hola').digest('hex');
     await call(server, {
