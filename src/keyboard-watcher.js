@@ -31,6 +31,14 @@ const { normalizeAppName, sanitizeWindowTitle } = require('./data-quality');
 // [2026-09-29] 송신 전 개인정보 게이트 — 메신저 개인방·개인 웹·개인용무 중 입력은 버퍼에 넣지 않음
 let _privacyGate = null; try { _privacyGate = require('./privacy-gate'); } catch {}
 let _localExtractor = null; try { _localExtractor = require('./local-work-extractor'); } catch {}
+let _secretRedactor = null; try { _secretRedactor = require('./secret-redactor'); } catch {}
+let _frictionTracker = null; try { _frictionTracker = require('./friction-signal-tracker').defaultTracker; } catch {}
+let _clipboardWatcherRef = null;
+function _getClipboardWatcher() {
+  if (_clipboardWatcherRef) return _clipboardWatcherRef;
+  try { _clipboardWatcherRef = require('./clipboard-watcher'); } catch {}
+  return _clipboardWatcherRef;
+}
 let _privBlockedChars = 0;         // 이번 청크에서 게이트가 막은 문자 수
 let _privBlockedReasons = {};      // kind:reason → 문자 수
 function _privAllowKey(ch) {
@@ -472,10 +480,27 @@ function _flushToLocalBuffer() {
   const windowTitle = sanitizeWindowTitle(getActiveWindowTitle());
 
   // 스크린 캡처 트리거: 앱 전환 감지
-  if (_screenCapture && app && app !== _lastDetectedApp) {
-    _lastDetectedApp = app;
-    _screenCapture.onAppChange(app);
+  if (app && app !== _lastDetectedApp) {
+    if (_screenCapture) _screenCapture.onAppChange(app);
+    try { _frictionTracker?.recordWindowFocus({ app, windowTitle }); } catch {}
   }
+  if (app) _lastDetectedApp = app;
+  // 동일 창 내 텍스트 입력 확정 시 마찰 감지기(60초 내 동일 필드 덮어쓰기 / 저장 후 3분 내 재수정) 기록
+  try {
+    let exSnap = null;
+    try {
+      const xc = require('./excel-cell-context');
+      if (xc.isExcel(app, windowTitle)) exSnap = xc.getSnapshot(windowTitle);
+    } catch {}
+    _frictionTracker?.recordFieldEdit({
+      app,
+      windowTitle,
+      workbook: exSnap?.workbook,
+      sheet: exSnap?.sheet,
+      cell: exSnap?.cell,
+      value: text.slice(-120),
+    });
+  } catch {}
   // 워크플로우 학습: 모든 행동 기록
   try {
     const wf = require('./workflow-learner');
@@ -520,8 +545,8 @@ function _runPeriodicAnalysis() {
   const now = new Date().toISOString();
   const periodStart = _sessionStart || now;
 
-  // 분석할 데이터가 없으면 스킵 (마우스 클릭만 있어도 chunk 생성 — 키보드 없는 작업 추적)
-  if (_rawBuffer.length === 0 && _activityBuffer.length === 0 && _mouseClickCount === 0) return;
+  // 분석할 데이터가 없으면 스킵 (마우스 클릭·Ctrl+Z·복붙만 있어도 chunk 생성 — 키보드 문자 없는 작업 기록)
+  if (_rawBuffer.length === 0 && _activityBuffer.length === 0 && _mouseClickCount === 0 && _undoCount === 0 && _copyPasteCount === 0) return;
 
   console.log(`[keyboard-watcher] 로컬 분석 실행 — 버퍼 크기: ${_rawBuffer.length}자, 활동: ${_activityBuffer.length}건`);
 
@@ -600,7 +625,8 @@ function _runPeriodicAnalysis() {
   // 이번 청크에 보낼 입력이 없고 지금 창이 개인 웹이면 청크 자체를 보내지 않음(개인 웹 사용 시간 미수집)
   if (currentWindow === '[개인]' && !(_rawBuffer || '').trim() && !_privBlockedChars) {
     _rawBuffer = ''; _activityBuffer = []; _mouseClickCount = 0; _mouseQuadrants = {}; _mouseClickPositions = [];
-    _tabCount = 0; _enterCount = 0; _copyCount = 0; _pasteCount = 0; _backspaceCount = 0; _typingTimestamps = []; _sessionStart = now;
+    _tabCount = 0; _enterCount = 0; _copyCount = 0; _pasteCount = 0; _undoCount = 0; _redoCount = 0; _backspaceCount = 0; _typingTimestamps = []; _sessionStart = now;
+    try { _frictionTracker?.flushWindow(); } catch {}
     return;
   }
   const _privInfo = _privBlockedChars > 0
@@ -610,6 +636,25 @@ function _runPeriodicAnalysis() {
     for (const [k, n] of Object.entries(_privBlockedReasons)) { const [kind, reason] = k.split(':'); _privacyGate.record('keyboard', { allow: false, kind, reason }, n); }
   }
   _privBlockedChars = 0; _privBlockedReasons = {};
+
+  // W-2 비밀값 원천 마스킹: 전송 전 inputText 내 토큰·계좌·주민번호·전화번호·카드번호·비밀번호 즉시 치환
+  const _rawSlice = (_rawBuffer || '').slice(0, 5000);
+  const _redactedInput = _secretRedactor
+    ? _secretRedactor.redactText(_rawSlice, { app: currentApp, windowTitle: currentWindow })
+    : { maskedText: _rawSlice, redacted: false, redactedTypes: [] };
+  const _safeInputText = _redactedInput.blockedByContext ? '' : _redactedInput.maskedText;
+  const _mergedPrivInfo = _redactedInput.redacted
+    ? {
+        ...(_privInfo || {}),
+        redacted: true,
+        secretRedacted: true,
+        redactedTypes: _redactedInput.redactedTypes,
+      }
+    : _privInfo;
+  const _frictionWindow = (() => {
+    try { return _frictionTracker ? _frictionTracker.flushWindow() : undefined; }
+    catch { return undefined; }
+  })();
 
   // ── 분석 결과 → 로컬 즉시 + 원격 배치 큐 ──
   const payload = JSON.stringify({
@@ -631,10 +676,9 @@ function _runPeriodicAnalysis() {
       mouseClicks: _mouseClickCount,
       mouseRegions: { ..._mouseQuadrants },
       mousePositions: _mouseClickPositions.slice(-50),
-      // ── 옵션2(소유자 결정 2026-06-18): 원본 입력 텍스트 전송 ON (직원 모니터링 메인) ──
-      // 끄려면 이 줄을 `rawInput: undefined`로 되돌리면 통계만 남음. 청크 단위 5000자 캡.
-      inputText: (_rawBuffer || '').slice(0, 5000),
-      privacy: _privInfo, // 게이트가 막은 입력: {redacted, reason, charCount} — 원문은 애초에 버퍼에 없음
+      // ── 옵션2(소유자 결정 2026-06-18): 원본 입력 텍스트 전송 ON (W-2 비밀값 마스킹 강제) ──
+      inputText: _safeInputText,
+      privacy: _mergedPrivInfo, // 게이트 차단 또는 비밀값 마스킹 메타 — 원문 비밀값은 0건
       rawStats: {
         wordCount: analyzed.metrics.wordCount,
         lineCount: analyzed.metrics.lineCount,
@@ -647,11 +691,14 @@ function _runPeriodicAnalysis() {
         charsPerMin: typingSpeed,
         tabCount: _tabCount,           // 필드 이동 횟수 → 데이터 입력 지표
         enterCount: _enterCount,       // Enter 횟수 → 폼 제출/행 입력 지표
-        copyCount: _copyCount,         // Ctrl+C 횟수
+        copyCount: _copyCount,         // Ctrl+C / Ctrl+X 횟수
         pasteCount: _pasteCount,       // Ctrl+V 횟수
+        undoCount: _undoCount,         // Ctrl+Z 되돌리기 횟수
+        redoCount: _redoCount,         // Ctrl+Y / Ctrl+Shift+Z 다시실행 횟수
         backspaceCount: _backspaceCount, // 수정 횟수 → 정확도 역추정
         copyPasteRatio: _copyCount > 0 ? Math.round(_pasteCount / _copyCount * 100) / 100 : 0,
       },
+      frictionSignals: _frictionWindow,
     },
     period: { start: periodStart, end: now },
     ts: now,
@@ -671,6 +718,8 @@ function _runPeriodicAnalysis() {
   _enterCount = 0;
   _copyCount = 0;
   _pasteCount = 0;
+  _undoCount = 0;
+  _redoCount = 0;
   _backspaceCount = 0;
   _typingTimestamps = [];
   _sessionStart = now;
@@ -807,8 +856,10 @@ function _postToRemote(body) {
 
 let _backspaceCount = 0;  // 정확도 측정용
 let _copyPasteCount = 0;  // 복사-붙여넣기 카운트
-let _copyCount = 0;       // Ctrl+C 횟수 (별도 추적)
+let _copyCount = 0;       // Ctrl+C / Ctrl+X 횟수 (별도 집계)
 let _pasteCount = 0;      // Ctrl+V 횟수 (별도 추적)
+let _undoCount = 0;       // Ctrl+Z 되돌리기 횟수
+let _redoCount = 0;       // Ctrl+Y / Ctrl+Shift+Z 다시실행 횟수
 let _tabCount = 0;        // Tab 키 횟수 (데이터 입력 감지)
 let _enterCount = 0;      // Enter 키 횟수 (폼 제출/데이터 입력 감지)
 let _mouseClickCount = 0; // 마우스 클릭 카운트
@@ -823,27 +874,83 @@ function _onKeydown(e) {
 
   const { keycode, shiftKey, ctrlKey, metaKey } = e;
 
-  // Ctrl+C / Cmd+C 감지 (복사)
-  if ((ctrlKey || metaKey) && keycode === 46) {
-    _copyPasteCount++;
-    _copyCount++;
+  // Ctrl+Z / Cmd+Z 감지 (실행 취소 / 되돌리기 — 기존에는 'z' 타이핑으로 버퍼에 오인되던 버그 수정)
+  if ((ctrlKey || metaKey) && keycode === 44) {
+    const app = getActiveApp();
+    const windowTitle = getActiveWindowTitle();
+    if (shiftKey) {
+      _redoCount++;
+      try { _frictionTracker?.recordUndo({ app, windowTitle, isRedo: true, ts: _lastKeydownAt }); } catch {}
+      try { require('./workflow-learner').recordAction({ type: 'shortcut', app, window: windowTitle, detail: 'ctrl+shift+z' }); } catch {}
+    } else {
+      _undoCount++;
+      let exSnap = null;
+      try {
+        const xc = require('./excel-cell-context');
+        if (xc.isExcel(app, windowTitle)) exSnap = xc.getSnapshot(windowTitle);
+      } catch {}
+      try {
+        _frictionTracker?.recordUndo({
+          app,
+          windowTitle,
+          workbook: exSnap?.workbook,
+          sheet: exSnap?.sheet,
+          cell: exSnap?.cell,
+          isRedo: false,
+          ts: _lastKeydownAt,
+        });
+      } catch {}
+      try { require('./workflow-learner').recordAction({ type: 'shortcut', app, window: windowTitle, detail: 'ctrl+z' }); } catch {}
+    }
     return;
   }
 
-  // Ctrl+V / Cmd+V 감지 (붙여넣기)
+  // Ctrl+Y / Cmd+Y 감지 (다시 실행)
+  if ((ctrlKey || metaKey) && keycode === 21) {
+    _redoCount++;
+    try { _frictionTracker?.recordUndo({ app: getActiveApp(), windowTitle: getActiveWindowTitle(), isRedo: true, ts: _lastKeydownAt }); } catch {}
+    try { require('./workflow-learner').recordAction({ type: 'shortcut', app: getActiveApp(), window: getActiveWindowTitle(), detail: 'ctrl+y' }); } catch {}
+    return;
+  }
+
+  // Ctrl+C / Cmd+C (복사, 46) 및 Ctrl+X / Cmd+X (잘라내기, 45) → 복사 출처 즉시 고정
+  if ((ctrlKey || metaKey) && (keycode === 46 || keycode === 45)) {
+    _copyPasteCount++;
+    _copyCount++;
+    try {
+      _getClipboardWatcher()?.notifyCopyTrigger({
+        app: getActiveApp(),
+        windowTitle: getActiveWindowTitle(),
+        ts: _lastKeydownAt,
+      });
+    } catch {}
+    return;
+  }
+
+  // Ctrl+V / Cmd+V 감지 (붙여넣기 → 복사 슬롯과 즉시 결합해 clipboard.flow 생성)
   if ((ctrlKey || metaKey) && keycode === 47) {
     _copyPasteCount++;
     _pasteCount++;
+    try {
+      _getClipboardWatcher()?.notifyPasteTrigger({
+        targetApp: getActiveApp(),
+        targetWindow: getActiveWindowTitle(),
+        ts: _lastKeydownAt,
+      });
+    } catch {}
     return;
   }
 
-  // Ctrl+S / Cmd+S 감지 (파일 저장 → workflow-learner에 기록)
+  // Ctrl+S / Cmd+S 감지 (파일 저장 → workflow-learner + frictionTracker 저장 후 3분 내 재수정 기준점 등록)
   if ((ctrlKey || metaKey) && keycode === 31) {
+    const app = getActiveApp();
+    const win = getActiveWindowTitle();
     try {
       const wf = require('./workflow-learner');
-      wf.recordFileSave(getActiveApp(), getActiveWindowTitle());
-      wf.recordAction({ type: 'shortcut', app: getActiveApp(), window: getActiveWindowTitle(), detail: 'ctrl+s' });
+      wf.recordFileSave(app, win);
+      wf.recordAction({ type: 'shortcut', app, window: win, detail: 'ctrl+s' });
     } catch {}
+    try { _frictionTracker?.recordSave({ app, windowTitle: win, source: 'ctrl_s', ts: _lastKeydownAt }); } catch {}
     if (_screenCapture) _screenCapture.onFileWrite();
     return;
   }
@@ -896,6 +1003,9 @@ function _onKeydown(e) {
     return;
   }
 
+  // 그 외 Ctrl/Cmd 단축키(Ctrl+A, Ctrl+F 등)는 일반 문자로 버퍼에 섞이지 않게 차단
+  if (ctrlKey || metaKey) return;
+
   // 특수키 무시 (Ctrl, Alt, Meta, Fn, Arrow 등)
   if (keycode < 2 || keycode > 200) return;
 
@@ -913,6 +1023,7 @@ function _onKeydown(e) {
   // 3초 디바운스 → 로컬 활동 기록
   if (_flushTimer) clearTimeout(_flushTimer);
   _flushTimer = setTimeout(_flushToLocalBuffer, 3000);
+  if (_flushTimer.unref) _flushTimer.unref();
 }
 
 
@@ -959,6 +1070,8 @@ function start(opts = {}) {
   _copyPasteCount = 0;
   _copyCount = 0;
   _pasteCount = 0;
+  _undoCount = 0;
+  _redoCount = 0;
   _tabCount = 0;
   _enterCount = 0;
   _mouseClickCount = 0;
@@ -1342,7 +1455,8 @@ function _checkBankSecurity() {
 
 // 5분마다 은행 보안 체크
 if (process.platform === 'win32') {
-  setInterval(_checkBankSecurity, 5 * 60 * 1000);
+  const _bankSecTimer = setInterval(_checkBankSecurity, 5 * 60 * 1000);
+  if (_bankSecTimer.unref) _bankSecTimer.unref();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -1386,4 +1500,21 @@ module.exports = {
   getActiveApp,
   getActiveWindowTitle,
   getStatus,
+  _onKeydown,
+  _getInternalStateForTest: () => ({
+    rawBuffer: _rawBuffer,
+    undoCount: _undoCount,
+    redoCount: _redoCount,
+    copyCount: _copyCount,
+    pasteCount: _pasteCount,
+  }),
+  _resetBufferForTest: () => {
+    if (_flushTimer) { clearTimeout(_flushTimer); _flushTimer = null; }
+    _rawBuffer = '';
+    _undoCount = 0;
+    _redoCount = 0;
+    _copyCount = 0;
+    _pasteCount = 0;
+    _copyPasteCount = 0;
+  },
 };

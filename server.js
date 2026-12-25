@@ -2715,13 +2715,17 @@ app.post('/api/daemon/analysis-result', async (req, res) => {
   }
 });
 
-// POST /api/daemon/excel-ingest — 발주서 xlsx 원본 수신 → 셀값 구조화 저장
+// POST /api/daemon/excel-ingest — 발주서 xlsx 원본 수신 → 셀값·수식 AST·전후 시트 diff 구조화 저장
 // 데몬(src/excel-collector.js)이 발주서만 선별해 base64로 올린다. 서버가 파싱해
-// excel.sheet 이벤트로 저장 → 발주검증 에이전트가 톡방값↔시트값 셀단위 대조에 사용.
+// excel.sheet 이벤트로 저장 → 발주검증·역산 에이전트가 톡방값↔시트값·원가 수식(`=`)·전후 diff 대조에 사용.
 // body 한도: 전역 express.json 2mb (데몬이 1.2MB 이상 원본은 스킵하므로 base64도 한도 내).
+const _excelSignalExtractor = require('./src/excel-signal-extractor');
+const _excelIngestSnapshots = new BoundedMap({ maxEntries: 250, ttlMs: 24 * 60 * 60 * 1000 });
+_memBounds.registerCache('excelIngestSnapshots', () => _excelIngestSnapshots.size, (now) => _excelIngestSnapshots.prune(now));
+
 app.post('/api/daemon/excel-ingest', async (req, res) => {
   try {
-    const { filename, fileBase64, hostname, mtime, sizeBytes } = req.body || {};
+    const { filename, fileBase64, hostname, mtime, sizeBytes, clientSheetDiff } = req.body || {};
     if (!filename || !fileBase64) {
       return res.status(400).json({ error: 'filename, fileBase64 필수' });
     }
@@ -2742,45 +2746,54 @@ app.post('/api/daemon/excel-ingest', async (req, res) => {
     } catch {}
     const excelWorkspaceId = await _resolveRequestWorkspaceId(req, { pool: _excelPool, hostname: deviceId, token, userId });
 
-    // ── 파싱 (xlsx: 기존 의존성) ─────────────────────────────────────────────
+    // ── 파싱 + 수식 AST/템플릿 + 시트 전후 diff (기존 rows/cells 하위 호환 100% 유지) ──
     const buf = Buffer.from(fileBase64, 'base64');
     if (buf.length > 3 * 1024 * 1024) {
       return res.status(413).json({ error: '파일이 너무 큽니다' });
     }
-    const XLSX = require('xlsx');
     const MAX_SHEETS = 20, MAX_CELLS = 3000, MAX_ROWS = 200;
-    let wb;
-    try { wb = XLSX.read(buf, { type: 'buffer', cellDates: true, sheetRows: MAX_ROWS + 1 }); }
-    catch (pe) { return res.status(422).json({ error: 'xlsx 파싱 실패: ' + pe.message }); }
+    let extracted;
+    try {
+      extracted = _excelSignalExtractor.extractWorkbookSignals(buf, {
+        maxSheets: MAX_SHEETS,
+        maxCells: MAX_CELLS,
+        maxRows: MAX_ROWS,
+      });
+    } catch (pe) {
+      return res.status(422).json({ error: 'xlsx 파싱 실패: ' + pe.message });
+    }
+
+    const snapKey = `${userId}|${String(filename).toLowerCase()}`;
+    const prevSnap = _excelIngestSnapshots.get(snapKey);
+    const serverDiff = _excelSignalExtractor.computeWorkbookDiff(prevSnap, extracted.snapshot, { maxChangesPerSheet: 80 });
+    _excelIngestSnapshots.set(snapKey, extracted.snapshot);
+    const effectiveDiff = (clientSheetDiff && clientSheetDiff.hasPrevSnapshot) ? clientSheetDiff : serverDiff;
 
     const ts = new Date().toISOString();
-    const sheetNames = (wb.SheetNames || []).slice(0, MAX_SHEETS);
     let totalCells = 0;
+    let totalFormulas = 0;
 
-    for (let si = 0; si < sheetNames.length; si++) {
-      const sheet = sheetNames[si];
-      const ws = wb.Sheets[sheet];
-      if (!ws || !ws['!ref']) continue;
-
-      // 셀 단위 {addr, value} (비어있지 않은 셀만, 상한 컷)
-      const cells = [];
-      const range = XLSX.utils.decode_range(ws['!ref']);
-      let truncated = false;
-      for (let r = range.s.r; r <= range.e.r && !truncated; r++) {
-        for (let c = range.s.c; c <= range.e.c; c++) {
-          const addr = XLSX.utils.encode_cell({ r, c });
-          const cell = ws[addr];
-          if (!cell || cell.v === undefined || cell.v === null || cell.v === '') continue;
-          cells.push({ addr, value: cell.w != null ? cell.w : cell.v });
-          if (cells.length >= MAX_CELLS) { truncated = true; break; }
-        }
-      }
-      // 행 프리뷰 (사람/에이전트 가독용, 상한 컷)
-      const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', blankrows: false }).slice(0, MAX_ROWS);
-      totalCells += cells.length;
+    for (const s of extracted.sheets) {
+      totalCells += s.cellCount;
+      totalFormulas += s.formulas.length;
+      const perSheetDiff = (effectiveDiff && effectiveDiff.bySheet && effectiveDiff.bySheet[s.sheet])
+        ? {
+            hasPrevSnapshot: !!effectiveDiff.hasPrevSnapshot,
+            previousCapturedAt: effectiveDiff.previousCapturedAt || null,
+            ...effectiveDiff.bySheet[s.sheet],
+          }
+        : {
+            hasPrevSnapshot: !!(effectiveDiff && effectiveDiff.hasPrevSnapshot),
+            addedCellCount: 0,
+            modifiedCellCount: 0,
+            deletedCellCount: 0,
+            formulaChangedCount: 0,
+            totalChangedCells: 0,
+            changes: [],
+          };
 
       await Promise.resolve(insertEvent({
-        id: `excel-sheet-${Date.now()}-${si}-${Math.random().toString(36).slice(2, 8)}`,
+        id: `excel-sheet-${Date.now()}-${s.sheetIndex}-${Math.random().toString(36).slice(2, 8)}`,
         type: 'excel.sheet',
         source: 'excel-collector',
         sessionId: `excel-${deviceId || 'unknown'}`,
@@ -2789,13 +2802,18 @@ app.post('/api/daemon/excel-ingest', async (req, res) => {
         timestamp: ts,
         data: {
           file: filename,
-          sheet,
-          sheetIndex: si,
-          cells,
-          rows,
-          rowCount: rows.length,
-          cellCount: cells.length,
-          truncated,
+          sheet: s.sheet,
+          sheetIndex: s.sheetIndex,
+          cells: s.cells,
+          rows: s.rows,
+          formulas: s.formulas,
+          formulaMap: s.formulaMap,
+          formulaTemplates: s.formulaTemplates,
+          formulaStats: s.formulaStats,
+          sheetDiff: perSheetDiff,
+          rowCount: s.rowCount,
+          cellCount: s.cellCount,
+          truncated: s.truncated,
           hostname: deviceId,
           fileMtime: mtime || null,
           fileSizeBytes: sizeBytes || buf.length,
@@ -2803,8 +2821,14 @@ app.post('/api/daemon/excel-ingest', async (req, res) => {
       }));
     }
 
-    console.log(`[excel-ingest] ${filename} → ${sheetNames.length}시트/${totalCells}셀 저장 (user=${userId})`);
-    res.json({ ok: true, sheets: sheetNames.length, cells: totalCells });
+    console.log(`[excel-ingest] ${filename} → ${extracted.sheets.length}시트/${totalCells}셀/수식${totalFormulas}개 저장 (user=${userId})`);
+    res.json({
+      ok: true,
+      sheets: extracted.sheets.length,
+      cells: totalCells,
+      formulas: totalFormulas,
+      changedCells: effectiveDiff && effectiveDiff.summary ? effectiveDiff.summary.totalChangedCells : 0,
+    });
   } catch (e) {
     console.error('[excel-ingest] error:', e.message);
     res.status(500).json({ error: 'Internal server error' });
