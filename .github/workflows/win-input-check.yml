@@ -1,0 +1,26 @@
+name: win-input-check
+on:
+  push:
+    branches: [tmp/win-input-check]
+permissions:
+  contents: read
+jobs:
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: python -m pip install --quiet pillow
+      - run: node wintest/run.js
+        timeout-minutes: 5
+      - run: ./wintest/sync.ps1
+        if: always()
+        shell: powershell
+        timeout-minutes: 3
+      - run: node --version; npx jest tests/unit/input-capture.test.js tests/unit/pair-capture.test.js 2>&1
+        if: always()
+        shell: bash
