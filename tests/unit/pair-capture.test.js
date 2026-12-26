@@ -2,7 +2,7 @@
 // 저장 전후 화면 짝 (실제 화면·전산 없음). 파이썬+Pillow 가 있으면 상주 캡처 프로그램도 실제로 돌린다.
 const fs = require('fs'), os = require('os'), path = require('path');
 const { spawn, spawnSync } = require('child_process');
-const { createPairer, createCam, prune, DEFAULTS } = require('../../src/pair-capture');
+const { createPairer, createCam, prune } = require('../../src/pair-capture');
 const { digest, cellOf } = require('../../src/work-action-digest');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-'));
@@ -81,8 +81,7 @@ describe('저장 전후 짝', () => {
     r.setTarget(true); r.p.pause(); r.p.onClick(r.now()); await r.go(300);
     expect(r.p.getStatus().grabs).toBe(0);
   });
-  test('기본은 꺼짐, 오래된 짝은 지운다', () => {
-    expect(DEFAULTS.enabled).toBe(false);
+  test('오래된 짝은 지운다', () => {
     const dir = path.join(tmp, 'old', '2026-12-01'); fs.mkdirSync(dir, { recursive: true });
     const now = Date.parse('2026-12-26');
     [40, 2, 1].forEach((d) => ['-before.png', '-after.png', '.json'].forEach((s) => fs.writeFileSync(path.join(dir, `pair-${now - d * 86400e3}${s}`), 'x')));
@@ -115,5 +114,16 @@ const hasPil = spawnSync('python3', ['-c', 'import PIL.ImageGrab'], { stdio: 'ig
   expect(r.sameSize).toBe(true); expect(r.diffPixels).toBeGreaterThan(0);
   expect(r.diffBox[0]).toBeGreaterThan(399); expect(r.diffBox[3]).toBeLessThan(320);
   expect(fs.readdirSync(path.join(tmp, 'x')).sort()).toEqual(['pair-1-after.png', 'pair-1-before.png']);
+  cam.stop();
+});
+
+test('찍는 데 1.5초가 넘는 일이 5번 이어지면 그만 찍는다', async () => {
+  const slow = path.join(tmp, 'slow.js');
+  fs.writeFileSync(slow, "require('readline').createInterface({input:process.stdin}).on('line',(l)=>{const c=JSON.parse(l);console.log(JSON.stringify({ok:true,ms:1800,bytes:1,id:c.id}))})");
+  const cam = createCam({ python: process.execPath, args: [slow], spawn });
+  for (let i = 0; i < 4; i++) await cam.grab(i);
+  expect(cam.tooSlow()).toBe(false);
+  await cam.grab(9);
+  expect(cam.tooSlow()).toBe(true);
   cam.stop();
 });

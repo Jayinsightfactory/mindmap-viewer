@@ -1,6 +1,8 @@
 'use strict';
 // 숫자패드·Enter 기록, 입력마다 번호·창·칸, 비밀번호 칸 제외 (실제 후킹·네트워크 없음)
 process.env.ORBIT_PRIVACY_NOIO = '1';
+const fs = require('fs'), os = require('os'), path = require('path');
+const config = require('../../src/input-capture-config');
 const kw = require('../../src/keyboard-watcher');
 const probe = require('../../src/foreground-probe');
 const { create } = require('../../src/input-timeline');
@@ -30,7 +32,7 @@ describe('키 번호표', () => {
     key(13); type('1', TOP); key(13, { shiftKey: true }); type('2', TOP); key(ENTER);
     expect(raw()).toBe('=1+2\n');
   });
-  test('켜지 않은 PC(기본)는 숫자패드를 기록하지 않고 맨 앞 창도 읽지 않는다', () => {
+  test('끈 PC 는 숫자패드를 기록하지 않고 맨 앞 창도 읽지 않는다', () => {
     let asked = 0;
     kw._setProbeForTest({ available: () => true, query: () => { asked++; return Promise.resolve(win); } }, false);
     type('120'); key(ENTER); type('7', TOP); kw._handleMousedown({ x: 1, y: 1 }); type('8', TOP);
@@ -104,6 +106,46 @@ describe('개인정보', () => {
   });
 });
 
+describe('비밀번호 칸인지 모를 때', () => {
+  const cases = [['브라우저 칸을 못 읽음', { app: 'chrome', password: false, unknown: true, title: '회원 정보' }],
+    ['암호를 묻는 창 제목', { app: 'excel', password: false, title: '암호' }], ['로그인 창 제목', { app: 'nenova', password: false, title: '로그인' }]];
+  test.each(cases)('%s: 숫자패드를 기록하지 않고, 업무 창으로 돌아오면 다시 기록한다', async (_n, w) => {
+    kw._setProbeForTest(fake); win = w;
+    kw._handleMousedown({ x: 1, y: 1 }); type('9182'); await wait(120);
+    win = NENOVA; kw._handleMousedown({ x: 2, y: 2 }); type('120'); await wait(120);
+    const p = kw._takePayloadForTest();
+    expect(p.inputText.includes('9182')).toBe(false);
+    expect(texts(p)).toEqual(['120']);
+  });
+  test('쉬었다 치는 사이 비밀번호 창이 저절로 떠도 남지 않는다', async () => {
+    kw._setProbeForTest(fake); type('12'); await wait(3100);
+    win = { ...NENOVA, password: true }; type('9182'); await wait(50);
+    expect(kw._takePayloadForTest().inputText).toBe('12');
+  }, 8000);
+});
+
+describe('켜고 끄기', () => {
+  const file = (name, o) => { const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-')), name); fs.writeFileSync(f, typeof o === 'string' ? o : JSON.stringify(o)); return f; };
+  const on = { inputDetail: true, pairCapture: true };
+  const pick = (g, l) => { const r = config.read(file('g.json', g), l ? file('l.json', l) : '/none'); return [r.detail, r.pair]; };
+  test('저장소 공통 스위치는 켜져 있고, PC 설정이 없어도 켜진다', () => {
+    const r = config.read(config.GLOBAL_PATH, '/none');
+    expect([r.detail, r.pair]).toEqual([true, true]);
+  });
+  test('공통 스위치를 끄면 PC 설정이 켜짐이어도 모두 꺼진다', () => {
+    const local = { inputDetail: { enabled: true }, pairCapture: { enabled: true } };
+    expect(pick({ inputDetail: false, pairCapture: false }, local)).toEqual([false, false]);
+    expect(pick({ inputDetail: false, pairCapture: true }, local)).toEqual([false, false]);
+    expect(pick({ inputDetail: true, pairCapture: false }, local)).toEqual([true, false]);
+    expect(pick('깨진 파일', local)).toEqual([false, false]);
+  });
+  test('PC 한 대만 끌 수 있다', () => {
+    expect(pick(on, { inputDetail: { enabled: false } })).toEqual([false, false]);
+    expect(pick(on, { default: 60000, pairCapture: { enabled: false } })).toEqual([true, false]);
+    expect(config.read(file('g.json', on), file('l.json', { pairCapture: { maxPairs: 9 } })).pairOptions).toEqual({ maxPairs: 9 });
+  });
+});
+
 describe('맨 앞 창', () => {
   test('메신저에서 전산으로 옮긴 직후 친 숫자의 앞자리가 빠지지 않는다', async () => {
     kw._setProbeForTest(fake);
@@ -115,16 +157,16 @@ describe('맨 앞 창', () => {
     expect(texts(p)).toEqual(['120']);
     expect(p.inputWindows[p.inputEvents.find((e) => e.k === 'text').w].app).toBe('nenova');
   });
-  test('창 읽기가 멈춰도 친 키를 잃지 않고 순서도 그대로다', async () => {
+  test('창 읽기가 멈춰도 윗줄 숫자는 잃지 않고 순서도 그대로다. 숫자패드는 그동안 기록하지 않는다', async () => {
     kw._setProbeForTest({ available: () => true, query: () => new Promise(() => {}) });
-    kw._handleMousedown({ x: 1, y: 1 }); type('12'); kw._handleMousedown({ x: 2, y: 2 }); type('34');
+    kw._handleMousedown({ x: 1, y: 1 }); type('12', TOP); kw._handleMousedown({ x: 2, y: 2 }); type('34', TOP); type('99');
     expect(raw()).toBe('');
     await wait(3400);
     expect(texts(kw._takePayloadForTest())).toEqual(['12', '34']);
   }, 8000);
   test('읽기 스크립트: 새 프로세스·COM 생성·칸 값 읽기 없음, 출력 해석', () => {
     expect(probe.PS).not.toMatch(/New-Object|Start-Process|ValuePattern|WM_GETTEXT/i);
-    expect(probe.parse('chrome\t1\t로그인')).toEqual({ app: 'chrome', password: true, title: '로그인' });
+    expect(probe.parse('chrome\t1\t로그인')).toEqual({ app: 'chrome', password: true, unknown: false, title: '로그인' });
     expect(probe.parse('')).toBeNull();
   });
 });

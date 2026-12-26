@@ -2869,3 +2869,14 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 4. 검증 상태: `node --check` PASS, 신규 22/22 PASS(간이 실행기), 기존 테스트는 수정 전후 결과 동일(간이 실행기, 일부 파일은 패키지 미설치로 못 돌림), `privacy-gate.check.js` ALL PASS, PowerShell 구문 오류 0. 미검증: 실제 Windows PC, 정식 `npm test`, PC 부하, 모니터 여러 대, 비밀번호 칸 판정 실측
 5. 주의/잠금: `main` 병합 즉시 서버 재배포 + 전 직원 데몬이 약 10분 안에 따라 받음. `setup/*` 미수정, COM New-Object 0건, AI 호출 0건, 자식 프로세스 `windowsHide`
 업무 연결: 화면 없음 — 데몬 수집기 / 주문 등록·변경에서 "무엇이 무엇으로 바뀌었나"의 근거 확보 / 숫자패드 입력 0% 기록·전후 화면 누락 해소 / 업무 판단 정확도 / 저장할 때마다 / 200건 저장으로 정답률 측정
+
+
+## 2026-12-27 숫자패드·저장 전후 화면을 전 직원 PC 에서 켬 + 한꺼번에 끄는 스위치
+- 요약: 사장님 결정으로 1대 시험 대신 전 PC 에서 켠다. `config/input-capture.json`(inputDetail·pairCapture)이 공통 스위치이고 `src/input-capture-config.js`가 PC 별 끄기와 합쳐 판정한다. 비밀번호 칸인지 확실히 모르면(창 읽기 실패·브라우저 칸 못 읽음·로그인/암호 창 제목) 숫자패드를 기록하지 않는다. 찍기가 느린 PC(1.5초 초과 5번)·부하 CRITICAL 은 전후 화면을 쉰다
+- 검색어: input-capture.json inputDetail pairCapture 공통 스위치 전체 끄기 kill switch 숫자패드 저장 전후 화면
+1. 작업 위치: `mindmap-viewer` / `feat/input-capture-all-pcs` → PR → squash 머지
+2. 완료된 것: 공통 스위치·PC 별 끄기, 비밀번호 칸 불확실 시 기록 안 함, 느린 PC 자동 쉼, 파이썬 확인 실패 시 10분마다 재시도, 상태를 heartbeat `modules.keyboard` 로 이동
+3. 남은 할 일: 월요일 출근 뒤 `/api/admin/daemon-health` 의 `modules.keyboard.foreground.detail/pad`, `modules.keyboard.pair.state/pairs` 확인 → 칸 찾기·채점 단계
+4. 검증 상태: 단위 테스트 30건 PASS(Linux·Windows), GitHub Windows 러너 실측(실제 창·실제 키 입력): 숫자패드 기록, WinForms·Edge 비밀번호 칸 미기록, 전후 화면 1쌍, 창 읽기 중앙 4~6ms, 화면 1장 45~49ms, 스위치를 끈 커밋을 OrbitCodeSync 스크립트가 받아 데몬을 멈추는 것. 미검증: 실제 직원 PC, 실제 nenova.exe 저장 메시지, 다중 모니터
+5. 주의/잠금: **전체 끄기** = 두 값을 false 로 바꿔 main 병합(켜져 있는 PC 약 10분, 꺼진 PC 는 다음 로그인 때). `setup/*` 미수정, COM New-Object 0건, AI 호출 0건
+업무 연결: 화면 없음 — 데몬 수집기 / 주문 등록·변경 근거 확보 / 전 직원 숫자패드·전후 화면 누락 해소 / 업무 판단 정확도 / 저장할 때마다 / 저장 200건으로 정답률 측정
