@@ -203,7 +203,7 @@ async function promote(pool, hours, opts = {}) {
       app: appLabel, apps, room, activity: (va || (wd ? waDigest.sentence(wd) : '') || ruleSentence(appLabel, ctx, room, typed, clicks)).slice(0, 200),
       activitySource: va ? 'vision' : (wd && waDigest.sentence(wd)) ? 'uia' : ruleSentence(appLabel, ctx, room, typed, clicks) ? 'rule' : '', screen: (vs || (wd ? wd.screen : '')).slice(0, 120), ctx,
       // nenova.exe 행동순서 요약(있을 때만): 단계·결과는 화면해독보다 정확한 1차 근거
-      ...(wd ? { uia: { screen: wd.screen, screens: wd.screens, steps: wd.steps, saved: wd.saved, confirmed: wd.confirmed, errors: wd.errors, fields: wd.fields, picks: wd.picks, n: wd.n } } : {}),
+      ...(wd ? { uia: { screen: wd.screen, screens: wd.screens, steps: wd.steps, saved: wd.saved, confirmed: wd.confirmed, errors: wd.errors, fields: wd.fields, cells: wd.cells, picks: wd.picks, n: wd.n } } : {}),
       sources: srcs, verified: c >= 0.67, confidence: c, typedChars: typed, clicks,
       durationSec: Math.round((a.end - a.start) / 1000), n: a.evs.length, auto,
       evidence: { events: evIds },

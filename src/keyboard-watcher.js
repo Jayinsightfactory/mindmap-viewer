@@ -33,6 +33,9 @@ let _privacyGate = null; try { _privacyGate = require('./privacy-gate'); } catch
 let _localExtractor = null; try { _localExtractor = require('./local-work-extractor'); } catch {}
 let _secretRedactor = null; try { _secretRedactor = require('./secret-redactor'); } catch {}
 let _frictionTracker = null; try { _frictionTracker = require('./friction-signal-tracker').defaultTracker; } catch {}
+let _fgProbe = null; try { _fgProbe = require('./foreground-probe'); } catch {}
+// [2026-12-26] 입력마다 번호·시각·창·칸. 친 글자는 담지 않고 inputText 안의 자리만 가리킨다.
+const _timeline = require('./input-timeline').create();
 let _clipboardWatcherRef = null;
 function _getClipboardWatcher() {
   if (_clipboardWatcherRef) return _clipboardWatcherRef;
@@ -42,6 +45,12 @@ function _getClipboardWatcher() {
 let _privBlockedChars = 0;         // 이번 청크에서 게이트가 막은 문자 수
 let _privBlockedReasons = {};      // kind:reason → 문자 수
 function _privAllowKey(ch) {
+  // 비밀번호 칸에 친 글자는 버퍼에 넣지 않는다(숫자패드가 기록되면서 숫자 비밀번호가 새로 남는 것 방지)
+  if (_focusIsPassword || isPasswordApp(getActiveApp())) {
+    _privBlockedChars++;
+    _privBlockedReasons['password_field:focus'] = (_privBlockedReasons['password_field:focus'] || 0) + 1;
+    return false;
+  }
   if (!_privacyGate) return true;
   try {
     const _app = getActiveApp();
@@ -60,6 +69,9 @@ function _privMaskTitle(app, title) {
   if (!_privacyGate || !title) return title;
   try { const v = _privacyGate.classify({ app, windowTitle: title }); return v.allow ? title : _privacyGate.maskedTitle(v.kind); } catch { return title; }
 }
+
+// 밖으로 나가는 기록에 쓰는 창제목 — 개인 메신저 방 이름·개인 웹 제목은 가린다
+function _safeWindowTitle() { return _privMaskTitle(getActiveApp(), getActiveWindowTitle()); }
 
 // ── 원격 서버 설정 (~/.orbit-config.json, 매번 동적 읽기) ───────────────────
 function _readOrbitConfig() {
@@ -146,6 +158,7 @@ let _lastDetectedApp = '';          // 앱 전환 감지용
 function setScreenCapture(sc) {
   _screenCapture = sc;
   // [2026-10-05] 훅 차단 PC 폴백: 30초 창 폴링 캐시를 스크린캡처에 공유 (새 프로세스 없음)
+  if (sc && typeof sc.setInputSeqProvider === 'function') sc.setInputSeqProvider(() => _timeline.lastSeq()); // 캡처 ↔ 입력 잇기
   if (sc && typeof sc.setForegroundProvider === 'function') sc.setForegroundProvider(() => ({ app: getActiveApp(), title: getActiveWindowTitle() }));
 }
 
@@ -185,6 +198,12 @@ function _loadWinShell() {
 async function _refreshWinCache() {
   if (process.platform !== 'win32') return;
   const ws = _loadWinShell();
+  if (_canProbeForeground()) {
+    const since = Date.now();
+    const s = await _fgProbe.query();
+    if (s) { _fgFails = 0; if (!_fgBusy && !_fgStaleSince) _applyForeground(s, since); return; }
+  }
+  // 폴백: 맨 앞 창을 못 읽으면 예전 방식(CPU 사용량순)
   if (ws && ws.isAvailable()) {
     try {
       const app = await ws.exec(PS_GET_APP, 4000);
@@ -228,8 +247,102 @@ function _stopWinPoll() {
   if (_winPollTimer) { clearInterval(_winPollTimer); _winPollTimer = null; }
 }
 
+// ── [2026-12-26] 진짜 맨 앞 창 ───────────────────────────────────────────────
+// 클릭·Tab·Enter·Alt+Tab 뒤에는 창이나 칸이 바뀌었을 수 있다(_fgStaleSince). 그 뒤 첫 글자가 오면
+// 맨 앞 창을 읽을 때까지(보통 수십 ms) 키를 잠깐 들고 있다가 순서대로 처리한다.
+//   → 다른 창에서 친 글자가 섞이거나, 창을 옮긴 직후 친 숫자의 앞자리가 빠지지 않는다.
+const FG_HOLD_MAX_MS = 1500;       // 이 안에 못 읽으면 알고 있던 창으로 처리(키를 잃지 않음)
+const FG_CLICK_DELAY_MS = 80;      // 클릭 뒤 창이 앞으로 나올 시간
+const MAX_HELD_KEYS = 400;
+let _focusIsPassword = false;
+let _fgStaleSince = 0;
+let _fgBusy = false;
+let _fgClickTimer = null;
+let _heldKeys = [];                // [{ e, t }] 또는 [{ click, t }] — 순서 그대로
+let _fgFails = 0;                  // 연속 실패. 5번이면 들고 있지 않는다(30초 폴링이 성공하면 복구)
+const _fgStats = { probes: 0, timeouts: 0, held: 0 };
+
+// 켜기(기본 꺼짐): ~/.orbit/capture-config.json 에 { "inputDetail": { "enabled": true } } 후 데몬 재시작.
+// 켠 PC 만 숫자패드를 기록하고, 진짜 맨 앞 창과 비밀번호 칸을 읽는다. 저장 전후 화면(pairCapture)을 켜면 함께 켜진다.
+let _detail = null;
+function _detailOn() {
+  if (_detail === null) {
+    try {
+      const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.orbit', 'capture-config.json'), 'utf8').replace(/^\uFEFF/, ''));
+      _detail = !!((c.inputDetail && c.inputDetail.enabled) || (c.pairCapture && c.pairCapture.enabled));
+    } catch { _detail = false; }
+  }
+  return _detail;
+}
+
+function _canProbeForeground() { try { return !!(_detailOn() && _fgProbe && _fgProbe.available()); } catch { return false; } }
+function _markForegroundStale(t) { if (_canProbeForeground() && !_fgStaleSince) _fgStaleSince = t; }
+
+function _applyForeground(s, since) {
+  // 이름을 못 알아본 창을 직전 앱으로 적지 않는다('unknown')
+  const app = normalizeAppName(s.app, 'unknown');
+  const title = sanitizeWindowTitle(s.title);
+  const changed = app !== _cachedApp || title !== _cachedTitle;
+  _cachedApp = app; _cachedTitle = title;
+  _focusIsPassword = !!s.password;
+  _timeline.noteWindow(since, app, title);
+  if (changed && !_paused && _screenCapture?.onForeground) {
+    _lastDetectedApp = app;
+    try { _screenCapture.onForeground(app, title); } catch {}
+  }
+}
+
+function _probeForeground() {
+  if (_fgBusy) return;
+  _fgBusy = true; _fgStats.probes++;
+  const since = _fgStaleSince || Date.now();
+  _fgStaleSince = 0;               // 읽는 동안 또 옮기면 다시 표시되고, 다음 글자에서 다시 읽는다
+  let done = false;
+  const finish = (s) => {
+    if (done) return;
+    done = true; clearTimeout(timer);
+    _fgBusy = false;
+    if (s) { _fgFails = 0; try { _applyForeground(s, since); } catch {} } else { _fgFails++; _fgStats.timeouts++; }
+    _releaseHeldKeys();
+  };
+  const timer = setTimeout(() => finish(null), FG_HOLD_MAX_MS);
+  Promise.resolve().then(() => _fgProbe.query(FG_HOLD_MAX_MS)).then(finish, () => finish(null));
+}
+
+function _releaseHeldKeys(force) {
+  while (_heldKeys.length) {
+    // 들고 있던 것 중에 클릭·Tab·Enter 가 있으면 그 뒤 글자는 다시 확인한다
+    if (_fgStaleSince && !force && _fgFails < 5) { if (!_fgClickTimer) _probeForeground(); return; }
+    const h = _heldKeys.shift();
+    try { if (h.click) _noteClick(h.click, h.t); else _processKeydown(h.e, h.t); } catch {}
+  }
+}
+
+function _noteClick(pos, t) {
+  _timeline.event(t, 'click', pos);
+  if (!_canProbeForeground()) return;
+  _markForegroundStale(t);
+  if (_fgClickTimer) clearTimeout(_fgClickTimer);
+  _fgClickTimer = setTimeout(() => { _fgClickTimer = null; if (_fgStaleSince) _probeForeground(); }, FG_CLICK_DELAY_MS);
+}
+
+/** 이 키를 들고 있어야 하면 true. 한 번 들기 시작하면 그 뒤 키도 순서를 지켜 함께 든다 */
+function _holdKey(e, t) {
+  if (!_heldKeys.length) {
+    if (!_fgBusy && !_fgStaleSince) return false;
+    if (_fgFails >= 5 || !_canProbeForeground()) return false;
+    const typed = _isEnter(e.keycode) || e.keycode === 14 || e.keycode === 15 || _keycodeToChar(e.keycode, e.shiftKey);
+    if (e.ctrlKey || e.metaKey || !typed) return false;
+  }
+  _heldKeys.push({ e, t }); _fgStats.held++;
+  if (_heldKeys.length >= MAX_HELD_KEYS) { _releaseHeldKeys(true); return true; }
+  if (!_fgBusy && !_fgClickTimer) _probeForeground();
+  return true;
+}
+
 // ── 현재 활성 앱 감지 (sync 인터페이스 유지) ───────────────────────────────
 function getActiveApp() {
+  if (_canProbeForeground()) return _cachedApp;
   if (process.platform === 'darwin') {
     const now = Date.now();
     if (now - _macCachedAppTs < _MAC_CACHE_MS) return _macCachedApp;
@@ -249,6 +362,7 @@ function getActiveApp() {
 
 // ── 활성 윈도우 타이틀 (sync 인터페이스 유지) ──────────────────────────────
 function getActiveWindowTitle() {
+  if (_canProbeForeground()) return _cachedTitle;
   if (process.platform === 'darwin') {
     const now = Date.now();
     if (now - _macCachedTitleTs < _MAC_CACHE_MS) return _macCachedTitle;
@@ -473,16 +587,18 @@ function _flushToLocalBuffer() {
   if (isPasswordApp(app)) {
     console.log(`[keyboard-watcher] 비밀번호 앱(${app}) 감지 → 버퍼 삭제`);
     _rawBuffer = '';
+    _timeline.clear();
     return;
   }
 
   // 윈도우 타이틀 수집 (뭘 하고 있는지) — 다른 곳에서 참조하므로 먼저 선언
   const windowTitle = sanitizeWindowTitle(getActiveWindowTitle());
+  const safeTitle = _privMaskTitle(app, windowTitle); // 밖으로 나가는 기록용(개인 방 이름 가림)
 
   // 스크린 캡처 트리거: 앱 전환 감지
   if (app && app !== _lastDetectedApp) {
     if (_screenCapture) _screenCapture.onAppChange(app);
-    try { _frictionTracker?.recordWindowFocus({ app, windowTitle }); } catch {}
+    try { _frictionTracker?.recordWindowFocus({ app, windowTitle: safeTitle }); } catch {}
   }
   if (app) _lastDetectedApp = app;
   // 동일 창 내 텍스트 입력 확정 시 마찰 감지기(60초 내 동일 필드 덮어쓰기 / 저장 후 3분 내 재수정) 기록
@@ -494,7 +610,7 @@ function _flushToLocalBuffer() {
     } catch {}
     _frictionTracker?.recordFieldEdit({
       app,
-      windowTitle,
+      windowTitle: safeTitle,
       workbook: exSnap?.workbook,
       sheet: exSnap?.sheet,
       cell: exSnap?.cell,
@@ -507,7 +623,7 @@ function _flushToLocalBuffer() {
     wf.recordAction({
       type: app !== _lastDetectedApp ? 'app_switch' : 'type',
       app,
-      window: windowTitle,
+      window: safeTitle,
       detail: `keys:${text.length}`,
       region: '',
     });
@@ -615,8 +731,11 @@ function _runPeriodicAnalysis() {
   }
 
   // ── 현재 활성 앱/윈도우 (최상위 필드로 포함 — 서버 저장 보장) ──
-  const currentApp = normalizeAppName(getActiveApp(), 'unknown');
-  const currentWindow = _privMaskTitle(currentApp, sanitizeWindowTitle(getActiveWindowTitle()));
+  // 글자를 친 창이 있으면 그 창으로 적는다(전송 순간 떠 있던 다른 창 이름으로 남지 않게)
+  const _typedWin = _timeline.typedWindow();
+  const currentApp = normalizeAppName(_typedWin ? _typedWin.app : getActiveApp(), 'unknown');
+  const _currentTitle = _typedWin ? _typedWin.title : sanitizeWindowTitle(getActiveWindowTitle());
+  const currentWindow = _privMaskTitle(currentApp, _currentTitle);
   // [2026-09-29] 개인정보 게이트: 창 이력의 개인 제목 마스킹 + 차단 요약(원문 없음)
   for (const _a of Object.keys(windowHistory)) {
     const _m = _privMaskTitle(_a, windowHistory[_a]);
@@ -627,6 +746,7 @@ function _runPeriodicAnalysis() {
     _rawBuffer = ''; _activityBuffer = []; _mouseClickCount = 0; _mouseQuadrants = {}; _mouseClickPositions = [];
     _tabCount = 0; _enterCount = 0; _copyCount = 0; _pasteCount = 0; _undoCount = 0; _redoCount = 0; _backspaceCount = 0; _typingTimestamps = []; _sessionStart = now;
     try { _frictionTracker?.flushWindow(); } catch {}
+    _timeline.clear();
     return;
   }
   const _privInfo = _privBlockedChars > 0
@@ -643,6 +763,21 @@ function _runPeriodicAnalysis() {
     ? _secretRedactor.redactText(_rawSlice, { app: currentApp, windowTitle: currentWindow })
     : { maskedText: _rawSlice, redacted: false, redactedTypes: [] };
   const _safeInputText = _redactedInput.blockedByContext ? '' : _redactedInput.maskedText;
+  // 입력 순서표 — 개인 창에서 한 입력은 빠지고, 가려진 글자는 자리도 붙이지 않는다
+  let _inputs = { events: [], windows: [], dropped: 0 };
+  try {
+    _inputs = _timeline.drain({
+      raw: _rawSlice, sent: _safeInputText,
+      mask: (t) => (_secretRedactor ? _secretRedactor.redactText(t).maskedText : t),
+      allow: (a, w) => !_privacyGate || _privacyGate.classify({ app: a, windowTitle: w }).allow,
+      maskTitle: _privMaskTitle, fallback: { app: currentApp, title: _currentTitle },
+    });
+  } catch (e) { console.warn('[keyboard-watcher] 입력 순서표 생략:', e.message); }
+  // 클릭한 순간에는 옛 창을 알고 있을 수 있어, 그 시각의 창으로 고쳐 적는다
+  const _clicks = _mouseClickPositions.slice(-50).map((p) => {
+    const w = _timeline.windowAt(p.t);
+    return w ? { ...p, app: w.app, win: _privMaskTitle(w.app, w.title) } : p;
+  });
   const _mergedPrivInfo = _redactedInput.redacted
     ? {
         ...(_privInfo || {}),
@@ -675,7 +810,10 @@ function _runPeriodicAnalysis() {
       summary: analyzed.summary,
       mouseClicks: _mouseClickCount,
       mouseRegions: { ..._mouseQuadrants },
-      mousePositions: _mouseClickPositions.slice(-50),
+      mousePositions: _clicks,
+      inputEvents: _inputs.events,       // [{seq,t,k,w,off,len,end,cell}] 글자는 inputText 의 off~off+len
+      inputWindows: _inputs.windows,     // inputEvents[].w 가 가리키는 창
+      inputEventsDropped: _inputs.dropped || undefined,
       // ── 옵션2(소유자 결정 2026-06-18): 원본 입력 텍스트 전송 ON (W-2 비밀값 마스킹 강제) ──
       inputText: _safeInputText,
       privacy: _mergedPrivInfo, // 게이트 차단 또는 비밀값 마스킹 메타 — 원문 비밀값은 0건
@@ -871,16 +1009,32 @@ function _onKeydown(e) {
   _lastKeydownAt = Date.now();   // 후킹 차단 감지용 — pause 여부와 무관하게 "수신됐다"는 사실을 기록
   // 은행 보안프로그램 일시정지 중이면 이벤트 무시
   if (_paused) return;
+  if (_holdKey(e, _lastKeydownAt)) return;
+  _processKeydown(e, _lastKeydownAt);
+}
 
+const _isEnter = (keycode) => keycode === 28 || keycode === 3612; // 일반 Enter, 숫자패드 Enter (13 은 '=' 키)
+// 방향키·Home·End·PgUp·PgDn·Ins·Del — 칸을 떠나거나 커서를 옮기는 키(글자 없음)
+const _isNavKey = (k) => (k & 0xff00) === 0xe000 || (k & 0xff00) === 0xee00 || [3655, 3657, 3663, 3665, 3666, 3667].includes(k);
+
+function _processKeydown(e, t) {
   const { keycode, shiftKey, ctrlKey, metaKey } = e;
+
+  // Alt+Tab·Win 키 = 창 이동. 글자로 넣지 않는다
+  if ((e.altKey && keycode === 15) || keycode === 3675 || keycode === 3676) {
+    _timeline.boundary('window');
+    _markForegroundStale(t);
+    return;
+  }
 
   // Ctrl+Z / Cmd+Z 감지 (실행 취소 / 되돌리기 — 기존에는 'z' 타이핑으로 버퍼에 오인되던 버그 수정)
   if ((ctrlKey || metaKey) && keycode === 44) {
+    _timeline.event(t, shiftKey ? 'redo' : 'undo');
     const app = getActiveApp();
-    const windowTitle = getActiveWindowTitle();
+    const windowTitle = _safeWindowTitle();
     if (shiftKey) {
       _redoCount++;
-      try { _frictionTracker?.recordUndo({ app, windowTitle, isRedo: true, ts: _lastKeydownAt }); } catch {}
+      try { _frictionTracker?.recordUndo({ app, windowTitle, isRedo: true, ts: t }); } catch {}
       try { require('./workflow-learner').recordAction({ type: 'shortcut', app, window: windowTitle, detail: 'ctrl+shift+z' }); } catch {}
     } else {
       _undoCount++;
@@ -897,7 +1051,7 @@ function _onKeydown(e) {
           sheet: exSnap?.sheet,
           cell: exSnap?.cell,
           isRedo: false,
-          ts: _lastKeydownAt,
+          ts: t,
         });
       } catch {}
       try { require('./workflow-learner').recordAction({ type: 'shortcut', app, window: windowTitle, detail: 'ctrl+z' }); } catch {}
@@ -908,8 +1062,8 @@ function _onKeydown(e) {
   // Ctrl+Y / Cmd+Y 감지 (다시 실행)
   if ((ctrlKey || metaKey) && keycode === 21) {
     _redoCount++;
-    try { _frictionTracker?.recordUndo({ app: getActiveApp(), windowTitle: getActiveWindowTitle(), isRedo: true, ts: _lastKeydownAt }); } catch {}
-    try { require('./workflow-learner').recordAction({ type: 'shortcut', app: getActiveApp(), window: getActiveWindowTitle(), detail: 'ctrl+y' }); } catch {}
+    try { _frictionTracker?.recordUndo({ app: getActiveApp(), windowTitle: _safeWindowTitle(), isRedo: true, ts: t }); } catch {}
+    try { require('./workflow-learner').recordAction({ type: 'shortcut', app: getActiveApp(), window: _safeWindowTitle(), detail: 'ctrl+y' }); } catch {}
     return;
   }
 
@@ -920,8 +1074,8 @@ function _onKeydown(e) {
     try {
       _getClipboardWatcher()?.notifyCopyTrigger({
         app: getActiveApp(),
-        windowTitle: getActiveWindowTitle(),
-        ts: _lastKeydownAt,
+        windowTitle: _safeWindowTitle(),
+        ts: t,
       });
     } catch {}
     return;
@@ -929,13 +1083,14 @@ function _onKeydown(e) {
 
   // Ctrl+V / Cmd+V 감지 (붙여넣기 → 복사 슬롯과 즉시 결합해 clipboard.flow 생성)
   if ((ctrlKey || metaKey) && keycode === 47) {
+    _timeline.event(t, 'paste');
     _copyPasteCount++;
     _pasteCount++;
     try {
       _getClipboardWatcher()?.notifyPasteTrigger({
         targetApp: getActiveApp(),
-        targetWindow: getActiveWindowTitle(),
-        ts: _lastKeydownAt,
+        targetWindow: _safeWindowTitle(),
+        ts: t,
       });
     } catch {}
     return;
@@ -943,14 +1098,15 @@ function _onKeydown(e) {
 
   // Ctrl+S / Cmd+S 감지 (파일 저장 → workflow-learner + frictionTracker 저장 후 3분 내 재수정 기준점 등록)
   if ((ctrlKey || metaKey) && keycode === 31) {
+    _timeline.event(t, 'save');
     const app = getActiveApp();
-    const win = getActiveWindowTitle();
+    const win = _safeWindowTitle();
     try {
       const wf = require('./workflow-learner');
       wf.recordFileSave(app, win);
       wf.recordAction({ type: 'shortcut', app, window: win, detail: 'ctrl+s' });
     } catch {}
-    try { _frictionTracker?.recordSave({ app, windowTitle: win, source: 'ctrl_s', ts: _lastKeydownAt }); } catch {}
+    try { _frictionTracker?.recordSave({ app, windowTitle: win, source: 'ctrl_s', ts: t }); } catch {}
     if (_screenCapture) _screenCapture.onFileWrite();
     return;
   }
@@ -959,24 +1115,27 @@ function _onKeydown(e) {
   if ((ctrlKey || metaKey) && keycode === 25) {
     try {
       const wf = require('./workflow-learner');
-      wf.recordAction({ type: 'shortcut', app: getActiveApp(), window: getActiveWindowTitle(), detail: 'ctrl+p (print)' });
+      wf.recordAction({ type: 'shortcut', app: getActiveApp(), window: _safeWindowTitle(), detail: 'ctrl+p (print)' });
     } catch {}
     if (_screenCapture?.onPrint) _screenCapture.onPrint();
     return;
   }
 
   // Ctrl+Enter 감지 (Excel 수식 확정, 대화 전송 등)
-  if (ctrlKey && keycode === 28) { // keycode 28 = Enter in most layouts
+  if (ctrlKey && _isEnter(keycode)) {
     try {
       const wf = require('./workflow-learner');
-      wf.recordAction({ type: 'shortcut', app: getActiveApp(), window: getActiveWindowTitle(), detail: 'ctrl+enter' });
+      wf.recordAction({ type: 'shortcut', app: getActiveApp(), window: _safeWindowTitle(), detail: 'ctrl+enter' });
     } catch {}
     const curApp = (getActiveApp() || '').toLowerCase();
     if (curApp.includes('excel') || curApp.includes('sheet')) {
       if (_screenCapture?.onExcelFormula) _screenCapture.onExcelFormula();
     }
     _enterCount++;
+    _timeline.boundary('enter');
     if (_privAllowKey('\n')) _rawBuffer += '\n';
+    _markForegroundStale(t);
+    _notifySubscribers('onEnter', { t });
     _flushToLocalBuffer();
     return;
   }
@@ -984,21 +1143,27 @@ function _onKeydown(e) {
   // Tab 키 감지 (데이터 입력/필드 이동 지표)
   if (keycode === 15) {
     _tabCount++;
+    _timeline.boundary('tab');
+    _markForegroundStale(t); // 아이디 칸 → 비밀번호 칸 이동을 놓치지 않는다
     if (_privAllowKey(' ')) _rawBuffer += '\t';
     return;
   }
 
   // Enter → 내부 flush (로컬 활동 기록에 추가, 서버 전송 아님)
-  if (keycode === 13) {
+  if (_isEnter(keycode)) {
     _enterCount++;
+    _timeline.boundary('enter');
     if (_privAllowKey('\n')) _rawBuffer += '\n';
+    _markForegroundStale(t);
+    _notifySubscribers('onEnter', { t });
     _flushToLocalBuffer();
     return;
   }
 
   // Backspace
   if (keycode === 14) {
-    if (_privAllowKey('\b')) _rawBuffer = _rawBuffer.slice(0, -1);
+    // 지금 친 글자를 지울 때만 버퍼에서 뺀다. 새 칸의 원래 값을 지울 때 앞 칸 숫자가 깎이던 문제 방지
+    if (_privAllowKey('\b') && _timeline.erase(t)) _rawBuffer = _rawBuffer.slice(0, -1);
     _backspaceCount++;
     return;
   }
@@ -1006,18 +1171,20 @@ function _onKeydown(e) {
   // 그 외 Ctrl/Cmd 단축키(Ctrl+A, Ctrl+F 등)는 일반 문자로 버퍼에 섞이지 않게 차단
   if (ctrlKey || metaKey) return;
 
-  // 특수키 무시 (Ctrl, Alt, Meta, Fn, Arrow 등)
-  if (keycode < 2 || keycode > 200) return;
+  if (_isNavKey(keycode) || keycode === 1) {
+    _timeline.boundary(keycode === 1 ? 'esc' : 'nav');
+    if (keycode === 3667 || keycode === 0xee53) _timeline.erase(t); // Delete = 원래 값을 지움
+    return;
+  }
 
-  // 출력 가능한 문자
+  // 출력 가능한 문자만 (Ctrl, Alt, Meta, Fn 등은 번호표에 없어 무시된다)
   const char = _keycodeToChar(keycode, shiftKey);
   if (!char) return;
 
-  if (_privAllowKey(char)) _rawBuffer += char;
+  if (_privAllowKey(char)) { _rawBuffer += char; _timeline.char(t, _rawBuffer.length); _notifySubscribers('onTypedChar', { t }); }
 
   // 타이핑 속도 추적 (최근 100개 타임스탬프)
-  const now = Date.now();
-  _typingTimestamps.push(now);
+  _typingTimestamps.push(t);
   if (_typingTimestamps.length > 100) _typingTimestamps = _typingTimestamps.slice(-100);
 
   // 3초 디바운스 → 로컬 활동 기록
@@ -1043,8 +1210,14 @@ const KEYMAP_SHIFT = {
   46:'C', 47:'V', 48:'B', 49:'N', 50:'M', 51:'<', 52:'>', 53:'?',
 };
 
+// 숫자패드(NumLock 켜짐). 꺼져 있으면 uiohook 이 0xEE00 대 번호(방향키 등)로 보낸다
+const KEYMAP_PAD = {
+  82:'0', 79:'1', 80:'2', 81:'3', 75:'4', 76:'5', 77:'6', 71:'7', 72:'8', 73:'9',
+  83:'.', 78:'+', 74:'-', 55:'*', 3637:'/',
+};
+
 function _keycodeToChar(code, shift) {
-  return (shift ? KEYMAP_SHIFT[code] : KEYMAP[code]) || null;
+  return (_detailOn() && KEYMAP_PAD[code]) || (shift ? KEYMAP_SHIFT[code] : KEYMAP[code]) || null;
 }
 
 
@@ -1129,7 +1302,10 @@ function _handleMousedown(e) {
   if (_paused) return; // 은행 보안 일시정지 중 무시
   _mouseClickCount++;
   // 클릭 좌표 기록 (최근 200개, 자동화 스크립트 생성용) — 앱/창 포함
-  _mouseClickPositions.push({ x: e.x, y: e.y, t: Date.now(), app: getActiveApp(), win: getActiveWindowTitle() });
+  const _clickAt = Date.now();
+  _mouseClickPositions.push({ x: e.x, y: e.y, t: _clickAt, app: getActiveApp(), win: _safeWindowTitle() });
+  const _pos = { x: e.x, y: e.y };
+  if (_heldKeys.length) _heldKeys.push({ click: _pos, t: _clickAt }); else _noteClick(_pos, _clickAt);
   if (_mouseClickPositions.length > 200) _mouseClickPositions = _mouseClickPositions.slice(-200);
   if (_screenCapture?.onMouseBurst) _screenCapture.onMouseBurst();
   if (_screenCapture?.onMouseClick) _screenCapture.onMouseClick({ x: e.x, y: e.y }); // 클릭 1번 → 2초 후 캡처
@@ -1137,7 +1313,7 @@ function _handleMousedown(e) {
   try {
     const wf = require('./workflow-learner');
     const q = `${e.x < 960 ? 'L' : 'R'}${e.y < 540 ? 'T' : 'B'}`;
-    wf.recordAction({ type: 'click', app: getActiveApp(), window: getActiveWindowTitle(), region: q, x: e.x, y: e.y });
+    wf.recordAction({ type: 'click', app: getActiveApp(), window: _safeWindowTitle(), region: q, x: e.x, y: e.y });
   } catch {}
   // Track click position regions (quadrant-based)
   const quadrant = `${e.x < 960 ? 'L' : 'R'}${e.y < 540 ? 'T' : 'B'}`;
@@ -1366,6 +1542,8 @@ function stop() {
   }
   _rawBuffer = '';
   _activityBuffer = [];
+  _heldKeys = []; _timeline.clear();
+  if (_fgClickTimer) { clearTimeout(_fgClickTimer); _fgClickTimer = null; }
 
   console.log('[keyboard-watcher] 종료 — 잔여 데이터 전송 완료');
 }
@@ -1392,6 +1570,8 @@ function getAnalysisHistory(count = 10) {
 function pause() {
   if (_paused) return;
   _paused = true;
+  _notifySubscribers('onPause', {});
+  _heldKeys = [];
   // 현재 버퍼 내용 보호를 위해 flush
   if (_rawBuffer) _flushToLocalBuffer();
   console.log('[keyboard-watcher] 일시정지됨 (은행 보안)');
@@ -1403,6 +1583,7 @@ function pause() {
 function resume() {
   if (!_paused) return;
   _paused = false;
+  _notifySubscribers('onResume', {});
   console.log('[keyboard-watcher] 재개됨');
 }
 
@@ -1483,6 +1664,7 @@ function getStatus() {
     lastErrorAt:  _kbLastErrorAt ? new Date(_kbLastErrorAt).toISOString() : null,
     lastErrorMsg: _kbLastErrorMsg || null,
     queueSize:    _remoteBatchQueue.length,
+    foreground:   { ..._fgStats, detail: _detailOn(), exact: _canProbeForeground() }, // 자세한 기록 켜짐 여부, 맨 앞 창 읽기 횟수·실패·잠깐 들고 있던 키 수
   };
 }
 
@@ -1498,7 +1680,9 @@ module.exports = {
   resume,
   isPaused,
   getActiveApp,
-  getActiveWindowTitle,
+  getActiveWindowTitle: _safeWindowTitle, // 밖(mouse-watcher 등)에서는 가린 제목만
+  noteCell: (t, col, row) => _timeline.noteCell(t, col, row),
+  lastInputSeq: () => _timeline.lastSeq(),
   getStatus,
   _onKeydown,
   _getInternalStateForTest: () => ({
@@ -1510,11 +1694,14 @@ module.exports = {
   }),
   _resetBufferForTest: () => {
     if (_flushTimer) { clearTimeout(_flushTimer); _flushTimer = null; }
-    _rawBuffer = '';
+    _rawBuffer = ''; _timeline.clear(); _heldKeys = []; _fgStaleSince = 0; _fgFails = 0; _focusIsPassword = false;
     _undoCount = 0;
     _redoCount = 0;
     _copyCount = 0;
     _pasteCount = 0;
     _copyPasteCount = 0;
   },
+  _handleMousedown,
+  _setProbeForTest: (p, detail = true) => { _fgProbe = p; _detail = detail; },
+  _takePayloadForTest: () => { _runPeriodicAnalysis(); const b = _remoteBatchQueue.pop(); return b ? JSON.parse(b).analyzed : null; },
 };

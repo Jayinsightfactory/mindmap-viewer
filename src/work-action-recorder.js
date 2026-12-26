@@ -34,6 +34,8 @@ let _events = 0, _emitted = 0, _sent = 0;
 let _lastEventAt = null;
 let _sidecarPerf = null;      // { cpuPct, wsMB, hooked, targets, t }
 let _stopped = false;
+let _listeners = [];          // PC 안에서 바로 쓰는 곳(입력 칸 잇기·저장 전후 화면). 전송용 반복 제거 전의 이벤트를 받는다
+let _tailMs = 2000;
 
 const ORBIT_DIR = path.join(os.homedir(), '.orbit');
 const BIN_DIR = path.join(ORBIT_DIR, 'bin');
@@ -187,7 +189,7 @@ function _scheduleRestart() {
 
 function _startTail() {
   if (_tailTimer) return;
-  _tailTimer = setInterval(_drainJsonl, 2000);
+  _tailTimer = setInterval(_drainJsonl, _tailMs);
   if (!_flushTimer) _flushTimer = setInterval(_flush, FLUSH_MS);
 }
 
@@ -213,6 +215,7 @@ function _drainJsonl() {
         if (obj.kind === '__end') continue;
         if (!obj.ev) continue;
         _events++;
+        for (const fn of _listeners) { try { fn(obj); } catch {} }
         if (!_filter.accept(obj)) continue;   // 반복 잡음/폭주 제거(위 DEDUP_*)
         _emitted++;
         _lastEventAt = obj.t || new Date().toISOString();
@@ -238,6 +241,14 @@ function _flush() {
 // perf-selfcheck 가 과부하 판정 시 호출 → 사이드카 훅 일시정지/재개
 function setPaused(paused) {
   try { if (_controlPath) fs.writeFileSync(_controlPath, paused ? 'pause' : 'run'); } catch {}
+}
+
+function onAction(fn) { if (typeof fn === 'function') _listeners.push(fn); }
+
+/** 읽는 주기 변경(기본 2초). 저장 전후 화면을 켠 PC 만 줄인다 */
+function setTailMs(ms) {
+  _tailMs = ms;
+  if (_tailTimer) { clearInterval(_tailTimer); _tailTimer = setInterval(_drainJsonl, _tailMs); }
 }
 
 function getStatus() {
@@ -282,4 +293,4 @@ function stop() {
   _child = null;
 }
 
-module.exports = { start, stop, getStatus, setPaused, _test: { makeFilter: _makeFilter } };
+module.exports = { start, stop, getStatus, setPaused, onAction, setTailMs, _test: { makeFilter: _makeFilter } };

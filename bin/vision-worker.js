@@ -1388,6 +1388,7 @@ function _whereCtx(src) {
     if (src && src.windowTitle) o.rawWindowTitle = String(src.windowTitle).slice(0, 200);
     if (src && src.excel && typeof src.excel === 'object') o.excel = src.excel;
     if (src && src.lastClick) o.lastClick = src.lastClick;
+    if (src && src.inputSeq) o.inputSeq = src.inputSeq;
     const cl = (src && Array.isArray(src.recentClicks) ? src.recentClicks : []).filter(c => c && typeof c.x === 'number' && typeof c.y === 'number').slice(-8).map(c => ({ x: c.x, y: c.y, t: c.t || null }));
     if (cl.length) o.clicks = cl;
   } catch {}

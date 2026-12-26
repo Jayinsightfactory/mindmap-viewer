@@ -703,6 +703,7 @@ let mouseWatcher    = null;
 let keyboardWatcher = null;
 let screenCapture   = null;
 let resourceGovernor = null;
+let pairCapture = null;        // 저장 전후 화면 짝(기본 꺼짐, capture-config.pairCapture.enabled)
 let workActionRecorder = null; // nenova 행동순서 캡쳐 사이드카 감시자 (추가·격리)
 let perfSelfCheck   = null;    // CPU 자기측정/느림판정/업데이트 성능게이트 (추가·격리)
 let rustCollectorSidecar = null; // Phase 1 카나리 1대 Opt-in Rust 수집기 (기본 OFF)
@@ -802,6 +803,7 @@ function _emitHeartbeat() {
       work: (() => { try { return _workUploaderRef && _workUploaderRef.getStats ? _workUploaderRef.getStats() : null; } catch { return null; } })(),
       egress: (() => { try { return _egressRef && _egressRef.getStats ? _egressRef.getStats() : null; } catch { return null; } })(), // 유출 이력 감시 통계 // 업무 드라이브 업로더 통계(원격 진단)
       workAction: (() => { try { return workActionRecorder && workActionRecorder.getStatus ? workActionRecorder.getStatus() : null; } catch { return null; } })(), // nenova 행동순서 캡쳐 사이드카 상태
+      pair: (() => { try { return pairCapture ? pairCapture.getStatus() : null; } catch { return null; } })(), // 저장 전후 화면 짝 상태(기본 off)
       perf: (() => { try { return perfSelfCheck && perfSelfCheck.getStatus ? perfSelfCheck.getStatus() : null; } catch { return null; } })(), // 우리 프로세스 CPU%/RSS/핸들 + 느림판정
       rustCollector: (() => { try { return rustCollectorSidecar && rustCollectorSidecar.getStatus ? rustCollectorSidecar.getStatus() : null; } catch { return null; } })(), // Rust 수집기 카나리 상태(기본 OFF=null)
       codeVersion: _getCodeVersion(), // git HEAD(8) — fleet 코드세대 가시화(누가 최신인지)
@@ -1083,6 +1085,17 @@ async function main() {
       root: ROOT,
       config: _orbitConfig,
       report: _reportBatch, // 배치 업로드(기존 /api/hook + local-buffer 폴백)
+    });
+    // nenova 가 알려 준 열 이름·줄 번호를 키보드 입력에 붙인다
+    const { cellOf } = require(path.join(ROOT, 'src/work-action-digest'));
+    workActionRecorder.onAction((a) => {
+      const c = a.ev === 'FOCUS' || a.ev === 'SELECTION' ? cellOf(a.name) : null;
+      if (c) keyboardWatcher?.noteCell?.(Date.parse(a.t) || Date.now(), c.col, c.row);
+    });
+    pairCapture = require(path.join(ROOT, 'src/pair-capture'));
+    pairCapture.start({
+      keyboardWatcher, recorder: workActionRecorder,
+      resolvePython: () => require(path.join(ROOT, 'src/screen-capture'))._resolvePython(),
     });
   } catch (err) {
     console.warn('[personal-agent] 행동순서 캡쳐 사이드카 시작 실패(계속):', err.message);
@@ -1516,6 +1529,7 @@ async function main() {
     try { _flushFrictionQueue(); } catch {}
     try { require(path.join(ROOT, 'src/chrome-url-watcher'))?.stop?.(); } catch {}
     try { resourceGovernor?.stop?.(); } catch {}
+    try { pairCapture?.stop?.(); } catch {}
     try { workActionRecorder?.stop?.(); } catch {}
     try { perfSelfCheck?.stop?.(); } catch {}
     if (_rustConfigBootTimer) clearTimeout(_rustConfigBootTimer);
