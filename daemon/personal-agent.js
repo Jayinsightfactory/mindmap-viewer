@@ -703,7 +703,7 @@ let mouseWatcher    = null;
 let keyboardWatcher = null;
 let screenCapture   = null;
 let resourceGovernor = null;
-let pairCapture = null;        // 저장 전후 화면 짝(기본 꺼짐, capture-config.pairCapture.enabled)
+let pairCapture = null;        // 저장 전후 화면 짝(config/input-capture.json)
 let workActionRecorder = null; // nenova 행동순서 캡쳐 사이드카 감시자 (추가·격리)
 let perfSelfCheck   = null;    // CPU 자기측정/느림판정/업데이트 성능게이트 (추가·격리)
 let rustCollectorSidecar = null; // Phase 1 카나리 1대 Opt-in Rust 수집기 (기본 OFF)
@@ -774,7 +774,7 @@ function _emitHeartbeat() {
     const modules = {};
     // 안전 호출 — 모듈 로드 실패했으면 unknown
     try { modules.mouse    = mouseWatcher?.getStatus?.()    || { state: 'unloaded' }; } catch (e) { modules.mouse    = { state: 'error', err: e.message }; }
-    try { modules.keyboard = keyboardWatcher?.getStatus?.() || { state: 'unloaded' }; } catch (e) { modules.keyboard = { state: 'error', err: e.message }; }
+    try { modules.keyboard = keyboardWatcher?.getStatus?.() || { state: 'unloaded' }; if (pairCapture) modules.keyboard.pair = pairCapture.getStatus(); } catch (e) { modules.keyboard = { state: 'error', err: e.message }; }
     try { modules.screen   = screenCapture?.getStatus?.()   || { state: 'unloaded' }; } catch (e) { modules.screen   = { state: 'error', err: e.message }; }
 
     // overall 판정: 하나라도 dead/degraded면 전체 degraded
@@ -803,7 +803,6 @@ function _emitHeartbeat() {
       work: (() => { try { return _workUploaderRef && _workUploaderRef.getStats ? _workUploaderRef.getStats() : null; } catch { return null; } })(),
       egress: (() => { try { return _egressRef && _egressRef.getStats ? _egressRef.getStats() : null; } catch { return null; } })(), // 유출 이력 감시 통계 // 업무 드라이브 업로더 통계(원격 진단)
       workAction: (() => { try { return workActionRecorder && workActionRecorder.getStatus ? workActionRecorder.getStatus() : null; } catch { return null; } })(), // nenova 행동순서 캡쳐 사이드카 상태
-      pair: (() => { try { return pairCapture ? pairCapture.getStatus() : null; } catch { return null; } })(), // 저장 전후 화면 짝 상태(기본 off)
       perf: (() => { try { return perfSelfCheck && perfSelfCheck.getStatus ? perfSelfCheck.getStatus() : null; } catch { return null; } })(), // 우리 프로세스 CPU%/RSS/핸들 + 느림판정
       rustCollector: (() => { try { return rustCollectorSidecar && rustCollectorSidecar.getStatus ? rustCollectorSidecar.getStatus() : null; } catch { return null; } })(), // Rust 수집기 카나리 상태(기본 OFF=null)
       codeVersion: _getCodeVersion(), // git HEAD(8) — fleet 코드세대 가시화(누가 최신인지)
@@ -1096,6 +1095,7 @@ async function main() {
     pairCapture.start({
       keyboardWatcher, recorder: workActionRecorder,
       resolvePython: () => require(path.join(ROOT, 'src/screen-capture'))._resolvePython(),
+      isBusy: () => { try { return resourceGovernor?.getStatus?.()?.level === 'CRITICAL'; } catch { return false; } },
     });
   } catch (err) {
     console.warn('[personal-agent] 행동순서 캡쳐 사이드카 시작 실패(계속):', err.message);

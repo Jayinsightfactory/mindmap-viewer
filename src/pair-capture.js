@@ -1,8 +1,8 @@
 'use strict';
 /**
- * pair-capture.js — 저장 한 번의 "고치기 전"과 "고친 뒤" 화면을 짝으로 남긴다. 기본 꺼짐.
+ * pair-capture.js — 저장 한 번의 "고치기 전"과 "고친 뒤" 화면을 짝으로 남긴다.
  *
- * 켜기: ~/.orbit/capture-config.json 에 { "pairCapture": { "enabled": true } } 후 데몬 재시작 (그 PC 에서만 켜짐)
+ * 켜고 끄기: src/input-capture-config.js (저장소 공통 스위치 + PC 별 끄기). 아래는 PC 별 capture-config.json 의 pairCapture 에 넣는 값
  *   screens: 화면 이름 정규식(기본 "주문"), columns: 화면 이름을 아직 모를 때 쓰는 열 이름(기본 "수량")
  *
  * 순서: 클릭 → 창을 메모리에 찍음 → 첫 글자 직전 화면을 "전"으로 고정 → nenova 의 저장 성공 메시지
@@ -17,14 +17,16 @@ const path = require('path');
 const { screenOf, cellOf, norm } = require('./work-action-digest');
 
 const ORBIT_DIR = path.join(os.homedir(), '.orbit');
-const CONFIG_PATH = path.join(ORBIT_DIR, 'capture-config.json');
-const DEFAULTS = { enabled: false, proc: 'nenova', screens: '주문', columns: '수량', maxPairs: 500, maxDays: 30 };
+const DEFAULTS = { proc: 'nenova', screens: '주문', columns: '수량', maxPairs: 500, maxDays: 30 };
 const GRAB_GAP_MS = 200;             // 연속 클릭 때 찍는 간격
 const DIALOG_CLOSE_MS = 300;         // 메시지 창을 닫은 뒤 화면이 돌아올 시간
 const AFTER_WAIT_MS = 5000;          // 아무 조작이 없을 때 "후" 화면을 찍는 시간
 const MODAL_RETRY_MS = 15000;        // 메시지 창이 아직 떠 있으면 다시 보는 간격(최대 8번)
 const ABANDON_MS = 10 * 60 * 1000;   // 저장 없이 이만큼 지나면 그 수정은 버림
 const MAX_FRAMES = 40;
+const SLOW_GRAB_MS = 1500;           // 한 장에 이보다 오래 걸린 것이 5번 이어지면 그날은 쉰다
+const PYTHON_RETRY_MS = 10 * 60 * 1000; // 아침에 막 켠 PC 는 파이썬 확인이 시간 초과될 수 있어 다시 본다
+const LOW_DISK_BYTES = 5 * 1024 ** 3; // 남은 디스크가 이보다 적으면 50쌍만 둔다
 const SAVED_MSG = /(저장|등록|수정).{0,6}되었습니다/; // '조회가 완료되었습니다' 는 저장이 아님
 
 /**
@@ -192,7 +194,7 @@ function createPairer(o) {
 function createCam({ python, args, spawn }) {
   let child = null, buf = '', n = 1, starts = [];
   const calls = new Map();
-  let last = null;
+  let last = null, slow = 0;
   function up() {
     if (child) return true;
     const t = Date.now();
@@ -208,7 +210,7 @@ function createCam({ python, args, spawn }) {
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i); buf = buf.slice(i + 1);
         let r; try { r = JSON.parse(line); } catch { continue; }
-        if (r.ms != null) last = { ms: r.ms, kb: Math.round((r.bytes || 0) / 1024) };
+        if (r.ms != null) { last = { ms: r.ms, kb: Math.round((r.bytes || 0) / 1024) }; if (slow < 5) slow = r.ms > SLOW_GRAB_MS ? slow + 1 : 0; }
         const cb = calls.get(r.id); if (cb) { calls.delete(r.id); cb(r); }
       }
     });
@@ -229,15 +231,9 @@ function createCam({ python, args, spawn }) {
     grab: (frame) => call({ cmd: 'grab', frame }), pin: (frame) => call({ cmd: 'pin', frame }),
     unpin: (frame) => call({ cmd: 'unpin', frame }), save: (before, after, p) => call({ cmd: 'save', before, after, path: p }),
     clear: () => (child ? call({ cmd: 'clear' }) : null), stop: () => { if (child) { try { child.stdin.end(); } catch {} child = null; } },
-    getStatus: () => ({ alive: !!child, starts: starts.length, last }),
+    tooSlow: () => slow >= 5,
+    getStatus: () => ({ alive: !!child, starts: starts.length, last, tooSlow: slow >= 5 }),
   };
-}
-
-function readConfig() {
-  try {
-    let r = fs.readFileSync(CONFIG_PATH, 'utf8'); if (r.charCodeAt(0) === 0xFEFF) r = r.slice(1);
-    return { ...DEFAULTS, ...(JSON.parse(r).pairCapture || {}) };
-  } catch { return { ...DEFAULTS }; }
 }
 
 /** 오래된 짝 지우기: 30일 지났거나 500쌍을 넘은 것 */
@@ -254,21 +250,29 @@ function prune(dir, cfg, at = Date.now()) {
   return del.length;
 }
 
-let _pairer = null, _cam = null, _unsub = null, _pruneTimer = null, _state = 'off';
+function _diskFree(dir) { try { const s = fs.statfsSync(dir); return s.bavail * s.bsize; } catch { return Infinity; } }
 
-/** @param {object} d { keyboardWatcher, recorder, resolvePython } */
+let _pairer = null, _cam = null, _unsub = null, _pruneTimer = null, _retryTimer = null, _state = 'off';
+
+/** @param {object} d { keyboardWatcher, recorder, resolvePython, isBusy } isBusy = PC 가 아주 바쁨(그동안 찍지 않음) */
 function start(d) {
-  const cfg = readConfig();
-  if (!cfg.enabled) { _state = 'off'; return false; }
+  const on = require('./input-capture-config').read();
+  const cfg = { ...DEFAULTS, ...on.pairOptions };
+  if (!on.pair) { _state = 'off'; return false; }
   if (process.platform !== 'win32') { _state = 'not_windows'; return false; }
   const python = d.resolvePython();
-  if (!python) { _state = 'no_python'; return false; }
+  if (!python) {
+    _state = 'no_python';
+    _retryTimer = setTimeout(() => { _retryTimer = null; start(d); }, PYTHON_RETRY_MS);
+    if (_retryTimer.unref) _retryTimer.unref();
+    return false;
+  }
   const gate = require('./privacy-gate');
   const kw = d.keyboardWatcher, dir = path.join(ORBIT_DIR, 'pairs');
   _cam = createCam({ python, args: ['-u', path.join(__dirname, 'pair-cam.py'), cfg.proc], spawn: require('child_process').spawn });
   _pairer = createPairer({
     cam: _cam, config: cfg, dir, lastSeq: kw.lastInputSeq,
-    isTarget: () => { const app = kw.getActiveApp(); return String(app).toLowerCase() === String(cfg.proc).toLowerCase() && !kw.isPaused() && gate.classify({ app, windowTitle: kw.getActiveWindowTitle() }).allow; },
+    isTarget: () => { const app = kw.getActiveApp(); return String(app).toLowerCase() === String(cfg.proc).toLowerCase() && !kw.isPaused() && !_cam.tooSlow() && !(d.isBusy && d.isBusy()) && gate.classify({ app, windowTitle: kw.getActiveWindowTitle() }).allow; },
   });
   const p = _pairer;
   _unsub = kw.subscribeInput({
@@ -278,8 +282,9 @@ function start(d) {
   }, 'pair-capture');
   d.recorder.onAction((a) => p.onAction(a));
   d.recorder.setTailMs(300);
-  prune(dir, cfg);
-  _pruneTimer = setInterval(() => prune(dir, cfg), 3600e3);
+  const tidy = () => prune(dir, _diskFree(ORBIT_DIR) < LOW_DISK_BYTES ? { ...cfg, maxPairs: 50 } : cfg);
+  tidy();
+  _pruneTimer = setInterval(tidy, 3600e3);
   if (_pruneTimer.unref) _pruneTimer.unref();
   _state = 'on';
   console.log('[pair-capture] 저장 전후 화면 남기기 켜짐 — PC 안에만 보관:', dir);
@@ -287,6 +292,7 @@ function start(d) {
 }
 function stop() {
   if (_unsub) { _unsub(); _unsub = null; }
+  if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
   if (_pruneTimer) { clearInterval(_pruneTimer); _pruneTimer = null; }
   if (_pairer) _pairer.clear();
   if (_cam) _cam.stop();
@@ -294,4 +300,4 @@ function stop() {
 }
 function getStatus() { return _state === 'on' ? { state: _state, ..._pairer.getStatus(), cam: _cam.getStatus() } : { state: _state }; }
 
-module.exports = { start, stop, getStatus, createPairer, createCam, prune, readConfig, DEFAULTS };
+module.exports = { start, stop, getStatus, createPairer, createCam, prune, DEFAULTS };
