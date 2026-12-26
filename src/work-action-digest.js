@@ -11,6 +11,7 @@
  *   confirmed: 확정 누름 횟수
  *   errors  : 경고/오류 메시지 원문(짧게)
  *   fields  : 손댄 칸(그리드 열·필터)       — ["단 수량","필터:Prod Name"]
+ *   cells   : 손댄 칸의 줄 번호까지          — [{col:"단 수량",row:7}]
  *   picks   : 고른 값(국가·차수 등)         — ["호주","2026 47"]
  * 입력값(get_accValue)은 원본에도 없다(개인정보 원칙) — 값은 키보드 typedChars 로만 규모 파악.
  */
@@ -31,12 +32,18 @@ function screenOf(a) {
   return '';
 }
 
+// 그리드 칸 이름 → 열·줄 번호: "단 수량 row 7" → { col:"단 수량", row:7 }. 필터 줄은 칸이 아님
+function cellOf(name) {
+  const m = norm(name).match(/^(?!Auto filter row)(.+?) row (\d+)$/);
+  return m ? { col: m[1], row: Number(m[2]) } : null;
+}
+
 /**
  * @param {Array<{t?:string, ev:string, role:string, name:string}>} acts 시간순
- * @returns {{screen:string, screens:string[], steps:string[], saved:number, confirmed:number, errors:string[], fields:string[], picks:string[], n:number}}
+ * @returns {{screen:string, screens:string[], steps:string[], saved:number, confirmed:number, errors:string[], fields:string[], cells:{col:string,row:number}[], picks:string[], n:number}}
  */
 function digest(acts) {
-  const out = { screen: '', screens: [], steps: [], saved: 0, confirmed: 0, errors: [], fields: [], picks: [], n: acts.length };
+  const out = { screen: '', screens: [], steps: [], saved: 0, confirmed: 0, errors: [], fields: [], cells: [], picks: [], n: acts.length };
   const tms = acts.map(a => (a.t ? Date.parse(a.t) : NaN));
   // 콤보 목록 펼침 폭주: 1.5초 안 SELECTION 4건 이상 = 목록 항목 나열(선택 아님) → 값으로 쓰지 않음
   const burst = new Set();
@@ -61,8 +68,13 @@ function digest(acts) {
     // 칸: "단 수량 row 1" → "단 수량", "Auto filter row column Prod Name"/"품목명(색상) filter row" → "필터:…"
     let m = n.match(/^Auto filter row column (.+)$/) || n.match(/^(.+?) filter row$/);
     if (m) { addSet(out.fields, '필터:' + m[1], 10); return; }
-    m = n.match(/^(.+?) row \d+$/);
-    if (m) { addSet(out.fields, m[1], 10); return; }
+    const c = cellOf(n);
+    if (c) {
+      addSet(out.fields, c.col, 10);
+      const last = out.cells[out.cells.length - 1];
+      if (!(last && last.col === c.col && last.row === c.row) && out.cells.length < 40) out.cells.push(c);
+      return;
+    }
     if (a.role === 'btn' && (a.ev === 'FOCUS' || a.ev === 'STATECHANGE')) {
       if (n === '확정') out.confirmed++;
       pushU(out.steps, n, 25);
@@ -87,4 +99,4 @@ function sentence(d) {
   return `${d.screen || 'nenova'}${st ? ': ' + st : ''}${tail ? ' (' + tail + ')' : ''}`.slice(0, 200);
 }
 
-module.exports = { digest, sentence, screenOf, norm };
+module.exports = { digest, sentence, screenOf, cellOf, norm };

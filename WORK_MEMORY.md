@@ -2858,3 +2858,14 @@ rg -n --ignore-case "검색어" WORK_MEMORY.md WORKSPACE.md PROGRESS.md CLAUDE.m
 4. 검증 상태: 수정·추가 14개 파일 `node --check` 14/14 PASS, 신규 `signal-collectors-4core.test.js` 11/11 PASS, `privacy-gate.check.js` ALL PASS, 전체 `npm test` 63/63 suites (707/707 tests) PASS, 로컬 실제 `.xlsx` 25개(92시트 45,201셀) 전후 파서 실측 수식 추출 `0개(0.0%) → 4,803개(100.0%)`, `pstack-verify.cjs` PASS 확인. 미검증: 카나리 PC 1대 실데몬 기동 후 운영 DB 이벤트 적재량 실측
 5. 주의/잠금: `C:\Users\USER\mindmap-viewer` 본 폴더 및 `setup/*.ps1` 바이트 미수정, `main` 미푸시(Railway 즉시 재배포·전 직원 데몬 동기화 방지), COM `New-Object` 0건(`GetActiveObject`만 사용), `claude.exe` 호출 0건, 모든 Windows `child_process` `{ windowsHide: true }` 준수. 연결 목표: g01, g13, g18 / 학습 반영: 반영완료
 업무 연결: 화면 없음 — PC 데몬 신호 수집기 및 서버 엑셀 수집 파서 / 전 부서 엑셀 원가·재고 수식 계산 및 메신저·엑셀→전산 복붙 입력 단계 / 수식(`=`) 누락·수동 단건 반복 복붙·오입력 재수정 마찰의 원인 불명 사각지대 제거 / 업무 자동화 후보(도착원가·잔량 공식 자동화, 대량 붙여넣기 UI, 행별 되돌리기·전후 차이 가드) 자동 도출 기반 구축 / 파일 저장·복사·붙여넣기·키 입력 시 상시 경량 동작 / 2주 뒤 `excel.sheet` 수식 수집률(%)·`clipboard.flow` 표/반복복붙 감지 건수·`work.friction` 재수정 마찰 포착 건수 및 비밀값 원문 유출 0건.
+
+
+## 2026-12-26 숫자패드·Enter 기록, 입력 번호·창·줄 번호, 저장 전후 화면 짝(기본 꺼짐)
+- 요약: (1) `src/keyboard-watcher.js` Enter 를 28·3612 로 바로잡고(13 은 `=` 키) 숫자패드 번호표를 넣었다. (2) `src/input-timeline.js`가 입력마다 번호(seq)·시각·창·줄 번호를 붙여 `inputEvents`/`inputWindows`로 보내고, 캡처에는 `inputSeq`를 남겨 서로 이을 수 있다. `src/foreground-probe.js`가 GetForegroundWindow 로 창을 읽고, 비밀번호 칸에 친 글자는 버퍼에 넣지 않는다. 숫자패드와 창 읽기는 `capture-config.json` 의 `inputDetail.enabled` 를 켠 PC 에서만 돈다(기본 꺼짐). (3) `src/pair-capture.js`·`src/pair-cam.py`가 저장 한 번의 전·후 창 화면을 짝으로 PC 안(`~/.orbit/pairs`)에만 남긴다. 기본 꺼짐, 서버·AI 전송 없음
+- 검색어: inputDetail 숫자패드 numpad KEYMAP_PAD Enter 28 3612 inputEvents inputSeq noteCell foreground-probe GetForegroundWindow ES_PASSWORD pairCapture pair-cam before after
+1. 작업 위치: `mindmap-viewer` / `fix/daemon-input-and-save-pairs` (9da22c5 기준 → PR → squash 머지. 문제가 생기면 이 커밋을 revert)
+2. 완료된 것: 신규 4개 모듈, 기존 8개 파일 수정, 단위 테스트 2개 파일(22건)
+3. 남은 할 일: 사장님 승인(2026-12-27 일요일 병합) → PC 1대를 정해 `capture-config.json` 의 `pairCapture.enabled=true`(inputDetail 포함) 로 확인 → 이상 없으면 전 직원 `inputDetail` → 칸 찾기·채점 단계
+4. 검증 상태: `node --check` PASS, 신규 22/22 PASS(간이 실행기), 기존 테스트는 수정 전후 결과 동일(간이 실행기, 일부 파일은 패키지 미설치로 못 돌림), `privacy-gate.check.js` ALL PASS, PowerShell 구문 오류 0. 미검증: 실제 Windows PC, 정식 `npm test`, PC 부하, 모니터 여러 대, 비밀번호 칸 판정 실측
+5. 주의/잠금: `main` 병합 즉시 서버 재배포 + 전 직원 데몬이 약 10분 안에 따라 받음. `setup/*` 미수정, COM New-Object 0건, AI 호출 0건, 자식 프로세스 `windowsHide`
+업무 연결: 화면 없음 — 데몬 수집기 / 주문 등록·변경에서 "무엇이 무엇으로 바뀌었나"의 근거 확보 / 숫자패드 입력 0% 기록·전후 화면 누락 해소 / 업무 판단 정확도 / 저장할 때마다 / 200건 저장으로 정답률 측정

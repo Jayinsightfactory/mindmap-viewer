@@ -548,6 +548,7 @@ function _uploadCaptureToServer(filepath, trigger, context) {
           filename: path.basename(filepath),
           imageBase64: base64,  // 서버에서 Vision 분석용
           hostname: os.hostname(),
+          inputSeq: context.inputSeq,
         },
       }],
     });
@@ -712,7 +713,7 @@ async function uploadPendingToSpool(limit = 45) { // [2026-11-20] 30→45, 90초
       const base64 = fs.readFileSync(filepath).toString('base64');
       const ok = await _postSpool(serverUrl, token, {
         imageBase64: base64, app: meta.app || '', windowTitle: meta.windowTitle || '',
-        excel: meta.excel || undefined, lastClick: meta.lastClick || undefined,
+        excel: meta.excel || undefined, lastClick: meta.lastClick || undefined, inputSeq: meta.inputSeq,
         hostname: os.hostname(), userId, ts: new Date(epoch).toISOString(), trigger, captureId: f.replace(/\.png$/i, ''),
       });
       if (ok) { sentSet.add(f); count++; }
@@ -1036,7 +1037,7 @@ function capture(trigger = 'manual') {
     // PNG 파일명엔 app/창제목이 없어 백로그 분석이 메타를 잃는다. 캡처 시점 컨텍스트를 옆에 남긴다.
     try {
       const _mc = _resolveCaptureContext(_lastActiveApp, _lastWindowTitle);
-      const _side = { app: _mc.app || '', windowTitle: _mc.title || '', trigger };
+      const _side = { app: _mc.app || '', windowTitle: _mc.title || '', trigger, inputSeq: _inputSeq() }; // inputSeq = 이 화면 직전의 마지막 입력 번호
       // [2026-10-05 어디에넣음] 캡처 직전 클릭 좌표(30초 내) + 엑셀이면 시트·셀주소·수식줄값(UIA, 실패 시 생략)
       if (_lastClick && now - _lastClick.t <= 30000) _side.lastClick = { x: _lastClick.x, y: _lastClick.y, agoMs: now - _lastClick.t };
       let _xc = null;
@@ -1071,6 +1072,7 @@ function capture(trigger = 'manual') {
       previousCapture: prevCapturePath || '',
       cooltime: _effectiveCooltime(_lastActiveApp, trigger),
       capturePolicy: _getTriggerPolicy(trigger),
+      inputSeq: _inputSeq(),
     };
 
     if (_shouldSendImage(trigger, _lastActiveApp)) {
@@ -1132,6 +1134,14 @@ function onAppChange(appName) {
     _updateActivityLevel(cleanApp, _lastWindowTitle);
     capture('app_switch');
   }
+}
+
+// [2026-12-26] 진짜 맨 앞 창이 바뀜. 제목을 먼저 맞춰 개인정보 게이트가 새 창 기준으로 판정하게 한다.
+// 같은 앱에서 제목만 바뀐 것은 상태만 맞추고 찍지 않는다(캡처 수를 늘리지 않음 — 찍는 조건은 예전 그대로).
+function onForeground(appName, title) {
+  if (!_running) return;
+  _lastWindowTitle = sanitizeWindowTitle(title);
+  onAppChange(appName);
 }
 
 // 트리거 2: 윈도우 타이틀 변경 → 캡처 (같은 앱 내에서 탭/문서 전환)
@@ -1260,6 +1270,7 @@ function _sendCaptureMetadata(filepath, trigger, context) {
           screenResolution: _detectScreenResolution(),
           filename: path.basename(filepath),
           hostname: os.hostname(),
+          inputSeq: context.inputSeq,
           // imageBase64 제외 — 서버 OOM 방지, 로컬에만 보관
         },
       }],
@@ -1423,6 +1434,9 @@ let _fbIdleInvalid = null;        // [2026-12-10] 유휴값 무효 판정 기록
 let _fbStats = { appchange: 0, timer: 0, bankSkip: 0, active: false };
 let _fbCaptureFn = (t) => capture(t); // 테스트에서 교체 가능
 
+let _inputSeqProvider = null;     // () => 마지막 입력 번호 (keyboard-watcher 주입)
+function setInputSeqProvider(fn) { _inputSeqProvider = typeof fn === 'function' ? fn : null; }
+function _inputSeq() { try { return (_inputSeqProvider && _inputSeqProvider()) || undefined; } catch { return undefined; } }
 function setForegroundProvider(fn) { _fgProvider = typeof fn === 'function' ? fn : null; }
 function _noteHookTrigger() { _lastHookTriggerAt = Date.now(); }
 
@@ -1633,6 +1647,7 @@ module.exports = {
   onKeyBurst, onMouseBurst, onMouseClick, onPrint, onExcelFormula,
   uploadPendingToServer, uploadPendingToSpool, _pruneTargets, _parseCaptureName, _spoolWorthUploading,
   pause, resume, isPaused,
+  onForeground, setInputSeqProvider, _resolvePython,
   setForegroundProvider, getFallbackStatus, _fallbackTestHooks,
   getStatus,
   CAPTURE_DIR,

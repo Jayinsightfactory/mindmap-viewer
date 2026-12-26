@@ -5125,7 +5125,7 @@ function _spoolSafeFile(name) { return /^[A-Za-z0-9._-]+\.json$/.test(name) ? na
 app.post('/api/vision/spool', async (req, res) => {
   const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   if (!token.startsWith('orbit_')) return res.status(401).json({ error: 'orbit token required' });
-  const { imageBase64, app: appName, hostname, windowTitle, userId: _bodyUserId, ts, trigger, captureId, excel, lastClick } = req.body || {};
+  const { imageBase64, app: appName, hostname, windowTitle, userId: _bodyUserId, ts, trigger, captureId, excel, lastClick, inputSeq } = req.body || {};
   if (!imageBase64 || !_bodyUserId) return res.status(400).json({ error: 'imageBase64, userId required' });
   // [2026-11-26] 화면 그림도 컴퓨터-번호 묶음(orbit_pc_links)을 따른다. PC 설정 파일에 옛 번호가 남아 있으면
   //   그림만 엉뚱한 번호로 쌓였다(11-24~25 조현욱·박성수 자리). 묶음이 없거나 조회가 실패하면 보내온 번호를 그대로 쓴다.
@@ -5160,6 +5160,7 @@ app.post('/api/vision/spool', async (req, res) => {
     // [2026-10-05 어디에넣음] 엑셀 시트·셀주소·수식줄값 + 직전 클릭 좌표(있을 때만, 짧게 잘라 보관)
     if (excel && typeof excel === 'object') { const ex = {}; for (const [k, n] of [['workbook', 160], ['sheet', 60], ['cell', 40], ['formula', 120]]) if (typeof excel[k] === 'string' && excel[k]) ex[k] = excel[k].slice(0, n); if (Object.keys(ex).length) meta.excel = ex; }
     if (lastClick && Number.isFinite(+lastClick.x) && Number.isFinite(+lastClick.y)) meta.lastClick = { x: Math.round(+lastClick.x), y: Math.round(+lastClick.y), agoMs: Number.isFinite(+lastClick.agoMs) ? Math.round(+lastClick.agoMs) : null };
+    if (Number.isSafeInteger(inputSeq)) meta.inputSeq = inputSeq; // 이 화면 직전의 마지막 입력 번호(keyboard.chunk inputEvents 와 잇는 열쇠)
     await fs.promises.writeFile(path.join(dir, `${id}.json`), JSON.stringify(meta));
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
