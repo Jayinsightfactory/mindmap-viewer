@@ -1,0 +1,5 @@
+{
+  "_설명": "전 직원 PC 공통 스위치. inputDetail=숫자패드·맨 앞 창·비밀번호 칸, pairCapture=저장 전후 화면(PC 안에만). false 로 바꿔 main 에 합치면 모든 PC 에서 꺼진다. PC 한 대만 끄려면 그 PC 의 ~/.orbit/capture-config.json 에 { \"inputDetail\": { \"enabled\": false } }",
+  "inputDetail": true,
+  "pairCapture": true
+}

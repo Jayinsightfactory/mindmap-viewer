@@ -201,7 +201,8 @@ async function _refreshWinCache() {
   if (_canProbeForeground()) {
     const since = Date.now();
     const s = await _fgProbe.query();
-    if (s) { _fgFails = 0; if (!_fgBusy && !_fgStaleSince) _applyForeground(s, since); return; }
+    if (s) { _fgFails = 0; _fgStats.ms = Date.now() - since; if (!_fgBusy && !_fgStaleSince) _applyForeground(s, since); return; }
+    _focusKnown = false;
   }
   // 폴백: 맨 앞 창을 못 읽으면 예전 방식(CPU 사용량순)
   if (ws && ws.isAvailable()) {
@@ -253,27 +254,28 @@ function _stopWinPoll() {
 //   → 다른 창에서 친 글자가 섞이거나, 창을 옮긴 직후 친 숫자의 앞자리가 빠지지 않는다.
 const FG_HOLD_MAX_MS = 1500;       // 이 안에 못 읽으면 알고 있던 창으로 처리(키를 잃지 않음)
 const FG_CLICK_DELAY_MS = 80;      // 클릭 뒤 창이 앞으로 나올 시간
+const FG_RECHECK_MS = 3000;
 const MAX_HELD_KEYS = 400;
 let _focusIsPassword = false;
 let _fgStaleSince = 0;
 let _fgBusy = false;
 let _fgClickTimer = null;
 let _heldKeys = [];                // [{ e, t }] 또는 [{ click, t }] — 순서 그대로
+let _fgLastKeyAt = 0;
 let _fgFails = 0;                  // 연속 실패. 5번이면 들고 있지 않는다(30초 폴링이 성공하면 복구)
 const _fgStats = { probes: 0, timeouts: 0, held: 0 };
 
-// 켜기(기본 꺼짐): ~/.orbit/capture-config.json 에 { "inputDetail": { "enabled": true } } 후 데몬 재시작.
-// 켠 PC 만 숫자패드를 기록하고, 진짜 맨 앞 창과 비밀번호 칸을 읽는다. 저장 전후 화면(pairCapture)을 켜면 함께 켜진다.
+// 켜고 끄기: src/input-capture-config.js (저장소 공통 스위치 + PC 별 끄기). 데몬이 시작할 때 한 번 읽는다.
+// 켜진 PC 는 숫자패드를 기록하고, 진짜 맨 앞 창과 비밀번호 칸을 읽는다.
 let _detail = null;
 function _detailOn() {
-  if (_detail === null) {
-    try {
-      const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.orbit', 'capture-config.json'), 'utf8').replace(/^\uFEFF/, ''));
-      _detail = !!((c.inputDetail && c.inputDetail.enabled) || (c.pairCapture && c.pairCapture.enabled));
-    } catch { _detail = false; }
-  }
+  if (_detail === null) { try { _detail = require('./input-capture-config').read().detail; } catch { _detail = false; } }
   return _detail;
 }
+// 지금 칸이 비밀번호 칸인지 확실히 아는 동안만 숫자패드를 기록한다. 창을 못 읽는 PC 에서는 예전처럼 기록하지 않는다
+let _focusKnown = false;
+const PASSWORD_TITLE = /암호|비밀번호|패스워드|로그인|password|passcode|passwort|log ?[io]n|sign ?in|\bpin\b/i;
+function _padOn() { return _detailOn() && _focusKnown; }
 
 function _canProbeForeground() { try { return !!(_detailOn() && _fgProbe && _fgProbe.available()); } catch { return false; } }
 function _markForegroundStale(t) { if (_canProbeForeground() && !_fgStaleSince) _fgStaleSince = t; }
@@ -285,6 +287,7 @@ function _applyForeground(s, since) {
   const changed = app !== _cachedApp || title !== _cachedTitle;
   _cachedApp = app; _cachedTitle = title;
   _focusIsPassword = !!s.password;
+  _focusKnown = !s.unknown && !PASSWORD_TITLE.test(title);
   _timeline.noteWindow(since, app, title);
   if (changed && !_paused && _screenCapture?.onForeground) {
     _lastDetectedApp = app;
@@ -302,7 +305,7 @@ function _probeForeground() {
     if (done) return;
     done = true; clearTimeout(timer);
     _fgBusy = false;
-    if (s) { _fgFails = 0; try { _applyForeground(s, since); } catch {} } else { _fgFails++; _fgStats.timeouts++; }
+    if (s) { _fgFails = 0; try { _applyForeground(s, since); } catch {} } else { _fgFails++; _fgStats.timeouts++; _focusKnown = false; }
     _releaseHeldKeys();
   };
   const timer = setTimeout(() => finish(null), FG_HOLD_MAX_MS);
@@ -328,10 +331,13 @@ function _noteClick(pos, t) {
 
 /** 이 키를 들고 있어야 하면 true. 한 번 들기 시작하면 그 뒤 키도 순서를 지켜 함께 든다 */
 function _holdKey(e, t) {
+  // 잠깐 쉬었다 치면 그사이 비밀번호 창이 저절로 떴을 수 있으니 다시 본다
+  if (t - _fgLastKeyAt > FG_RECHECK_MS) _markForegroundStale(t);
+  _fgLastKeyAt = t;
   if (!_heldKeys.length) {
     if (!_fgBusy && !_fgStaleSince) return false;
     if (_fgFails >= 5 || !_canProbeForeground()) return false;
-    const typed = _isEnter(e.keycode) || e.keycode === 14 || e.keycode === 15 || _keycodeToChar(e.keycode, e.shiftKey);
+    const typed = _isEnter(e.keycode) || e.keycode === 14 || e.keycode === 15 || (_detailOn() && KEYMAP_PAD[e.keycode]) || _keycodeToChar(e.keycode, e.shiftKey);
     if (e.ctrlKey || e.metaKey || !typed) return false;
   }
   _heldKeys.push({ e, t }); _fgStats.held++;
@@ -1217,7 +1223,7 @@ const KEYMAP_PAD = {
 };
 
 function _keycodeToChar(code, shift) {
-  return (_detailOn() && KEYMAP_PAD[code]) || (shift ? KEYMAP_SHIFT[code] : KEYMAP[code]) || null;
+  return (_padOn() && KEYMAP_PAD[code]) || (shift ? KEYMAP_SHIFT[code] : KEYMAP[code]) || null;
 }
 
 
@@ -1664,7 +1670,7 @@ function getStatus() {
     lastErrorAt:  _kbLastErrorAt ? new Date(_kbLastErrorAt).toISOString() : null,
     lastErrorMsg: _kbLastErrorMsg || null,
     queueSize:    _remoteBatchQueue.length,
-    foreground:   { ..._fgStats, detail: _detailOn(), exact: _canProbeForeground() }, // 자세한 기록 켜짐 여부, 맨 앞 창 읽기 횟수·실패·잠깐 들고 있던 키 수
+    foreground:   { ..._fgStats, detail: _detailOn(), exact: _canProbeForeground(), pad: _padOn() }, // 자세한 기록 켜짐 여부, 맨 앞 창 읽기 횟수·실패·잠깐 들고 있던 키 수
   };
 }
 
@@ -1694,7 +1700,7 @@ module.exports = {
   }),
   _resetBufferForTest: () => {
     if (_flushTimer) { clearTimeout(_flushTimer); _flushTimer = null; }
-    _rawBuffer = ''; _timeline.clear(); _heldKeys = []; _fgStaleSince = 0; _fgFails = 0; _focusIsPassword = false;
+    _rawBuffer = ''; _timeline.clear(); _heldKeys = []; _fgStaleSince = 0; _fgFails = 0; _focusIsPassword = false; _fgLastKeyAt = Date.now();
     _undoCount = 0;
     _redoCount = 0;
     _copyCount = 0;
@@ -1702,6 +1708,6 @@ module.exports = {
     _copyPasteCount = 0;
   },
   _handleMousedown,
-  _setProbeForTest: (p, detail = true) => { _fgProbe = p; _detail = detail; },
+  _setProbeForTest: (p, detail = true, known = true) => { _fgProbe = p; _detail = detail; _focusKnown = known; },
   _takePayloadForTest: () => { _runPeriodicAnalysis(); const b = _remoteBatchQueue.pop(); return b ? JSON.parse(b).analyzed : null; },
 };
